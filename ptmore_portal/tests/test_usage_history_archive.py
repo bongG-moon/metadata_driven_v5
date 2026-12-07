@@ -26,6 +26,13 @@ def archive_implementation(request, monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     monkeypatch.setitem(globals(), "archive_module", module)
+    return request.param
+
+
+@pytest.fixture
+def flask_archive_only(archive_implementation):
+    if archive_implementation != "ptmore_portal_flask":
+        pytest.skip("Flask uses the insert-only archive contract")
 
 
 class _Result:
@@ -34,9 +41,11 @@ class _Result:
         *,
         deleted_count: int = 0,
         matched_count: int = 0,
+        upserted_id: str | None = None,
     ) -> None:
         self.deleted_count = deleted_count
         self.matched_count = matched_count
+        self.upserted_id = upserted_id
 
 
 class _Cursor(list):
@@ -81,7 +90,12 @@ class _Collection:
         self.documents[key] = copy.deepcopy(dict(document))
 
     def update_one(self, selector, update, *, upsert: bool):
-        assert upsert is False
+        if upsert:
+            document = update["$setOnInsert"]
+            if self.find_one(selector) is not None:
+                return _Result(matched_count=1)
+            self.insert_one(document)
+            return _Result(upserted_id=document["_id"])
         key = str(selector["_id"])
         document = self.documents.get(key)
         if document is None or not _matches(document, selector):
@@ -219,7 +233,7 @@ def test_archive_identity_keeps_same_trace_id_in_different_projects_separate() -
     assert first != second
 
 
-def test_refresh_merges_and_retains_missing_rows() -> None:
+def test_refresh_merges_and_retains_missing_rows(archive_implementation) -> None:
     archive, client = _archive()
     start_day = date(2026, 8, 10)
     end_day = date(2026, 8, 11)
@@ -237,14 +251,8 @@ def test_refresh_merges_and_retains_missing_rows() -> None:
     assert first.upserted_count == 3
     assert first.removed_count == 0
     assert "delete" not in client.collection.events
-    assert client.collection.events[:6] == [
-        "replace",
-        "insert",
-        "replace",
-        "insert",
-        "replace",
-        "insert",
-    ]
+    is_flask = archive_implementation == "ptmore_portal_flask"
+    assert client.collection.events == (["insert"] if is_flask else ["replace", "insert"]) * 3
 
     # A later, fully successful Phoenix query returns no project-a record for
     # 8/11. The project-a archive is retained, while project-b is untouched
@@ -258,11 +266,11 @@ def test_refresh_merges_and_retains_missing_rows() -> None:
     )
 
     rows = archive.read_records(start_day=start_day, end_day=end_day)
-    assert second.upserted_count == 1
+    assert second.upserted_count == (0 if is_flask else 1)
     assert second.removed_count == 0
-    assert client.collection.events == ["replace"]
+    assert client.collection.events == ([] if is_flask else ["replace"])
     assert [(row["project"], row["trace_id"], row["question"]) for row in rows] == [
-        ("project-a", "trace-1", "정정된 DA 생산량"),
+        ("project-a", "trace-1", "DA 생산량 알려줘" if is_flask else "정정된 DA 생산량"),
         ("project-a", "trace-2", "DA 생산량 알려줘"),
         ("project-b", "trace-other", "DA 생산량 알려줘"),
     ]
@@ -278,7 +286,7 @@ def test_covered_scopes_uses_completed_markers_for_zero_record_days_and_filters_
         start_day=start_day,
         end_day=end_day,
         source_projects=("project-a", "project-b"),
-        refresh_started_at="2026-08-10T10:00:00+00:00",
+        refresh_started_at="2026-08-11T15:00:00+00:00",
     )
 
     # Every project/day queried by the completed Phoenix refresh is covered,
@@ -374,7 +382,7 @@ def test_older_refresh_does_not_delete_a_newer_concurrent_refresh_row() -> None:
     assert "delete" not in collection.events
 
 
-def test_older_refresh_cannot_overwrite_newer_same_trace_document() -> None:
+def test_older_refresh_cannot_overwrite_newer_same_trace_document(archive_implementation) -> None:
     """The document-level fence must work across independent Portal workers."""
 
     archive, client = _archive()
@@ -393,28 +401,32 @@ def test_older_refresh_cannot_overwrite_newer_same_trace_document() -> None:
         "refresh_started_at": "9999-12-31T23:59:59+00:00",
     }
 
-    with pytest.raises(archive_module.UsageHistoryArchiveError):
-        archive.refresh(
+    def refresh():
+        return archive.refresh(
             [_record("same-trace", question="더 오래된 Phoenix 결과")],
             start_day=date(2026, 8, 10),
             end_day=date(2026, 8, 10),
             source_projects=("project-a",),
         )
 
+    if archive_implementation == "ptmore_portal_flask":
+        assert refresh().upserted_count == 0
+        assert not client.collection.events
+    else:
+        with pytest.raises(archive_module.UsageHistoryArchiveError):
+            refresh()
+        assert client.collection.events[:2] == ["replace", "insert"]
+
     assert client.collection.documents[document_id]["question"] == "더 최신 Phoenix 결과"
-    # Conditional replacement fails, the follow-up insert sees the existing
-    # ``_id``, and the old refresh leaves the newer row untouched.
-    assert client.collection.events[:2] == ["replace", "insert"]
 
 
-def test_older_refresh_cannot_resurrect_trace_removed_by_newer_empty_result() -> None:
-    """A completed scope marker blocks old inserts after a newer stale delete."""
+def test_older_refresh_after_a_newer_completed_generation(archive_implementation) -> None:
+    """The Flask archive still adds unseen rows while keeping newer coverage."""
 
     archive, client = _archive()
     record = _record("removed-by-newer", question="오래된 결과에만 있던 질문")
     document_id = f"phoenix:{archive_module.usage_record_identity(record)}"
-    # Emulate a newer refresh that contained no trace X and therefore already
-    # deleted it.  The durable sentinel still records that newer generation.
+    # The global sentinel retains a completed generation from another refresh.
     client.collection.documents["__portal_usage_history_sync_lock__"] = {
         "_id": "__portal_usage_history_sync_lock__",
         "record_type": "usage_history_sync_lock",
@@ -430,14 +442,18 @@ def test_older_refresh_cannot_resurrect_trace_removed_by_newer_empty_result() ->
         source_projects=("project-a",),
     )
 
-    assert result.upserted_count == 0
+    is_flask = archive_implementation == "ptmore_portal_flask"
+    assert result.upserted_count == (1 if is_flask else 0)
     assert result.removed_count == 0
-    assert document_id not in client.collection.documents
+    assert (document_id in client.collection.documents) is is_flask
+    assert client.collection.documents["__portal_usage_history_sync_lock__"][
+        "last_completed_refresh_started_at"
+    ] == "9999-12-31T23:59:59+00:00"
     assert "replace" not in client.collection.events
 
 
-def test_late_phoenix_completion_uses_fetch_start_generation_not_mongo_arrival() -> None:
-    """An earlier request that reaches Mongo later cannot replace newer data."""
+def test_late_phoenix_completion_keeps_newer_coverage(archive_implementation) -> None:
+    """An earlier request that reaches Mongo later cannot replace newer coverage."""
 
     archive, client = _archive()
     day = date(2026, 8, 10)
@@ -449,8 +465,7 @@ def test_late_phoenix_completion_uses_fetch_start_generation_not_mongo_arrival()
         source_projects=("project-a",),
         refresh_started_at="2026-08-10T10:00:00+00:00",
     )
-    # A began earlier, then its slow Phoenix request completed after B.  It
-    # must be skipped even though this ``refresh`` call arrives second.
+    # A began earlier, then its slow Phoenix request completed after B.
     older = archive.refresh(
         [_record("late-old-trace", question="오래된 Phoenix 응답")],
         start_day=day,
@@ -461,8 +476,12 @@ def test_late_phoenix_completion_uses_fetch_start_generation_not_mongo_arrival()
 
     document_id = f"phoenix:{archive_module.usage_record_identity(_record('late-old-trace'))}"
     assert newer.upserted_count == 0
-    assert older.upserted_count == 0
-    assert document_id not in client.collection.documents
+    is_flask = archive_implementation == "ptmore_portal_flask"
+    assert older.upserted_count == (1 if is_flask else 0)
+    assert (document_id in client.collection.documents) is is_flask
+    marker = next(row for row in client.collection.documents.values()
+                  if row.get("record_type") == "usage_history_scope_marker")
+    assert marker["refresh_started_at"] == "2026-08-10T10:00:00+00:00"
 
 
 def test_expired_lease_stops_writer_but_empty_merge_does_not_hide_history() -> None:
@@ -569,7 +588,7 @@ def test_empty_refresh_preserves_existing_history_and_coverage():
     assert len(module.read_records(client.collection, day, day)) == 1
 
 
-def test_repeated_partial_refresh_adds_new_and_updates_same_without_duplicates():
+def test_repeated_partial_refresh_adds_new_without_duplicates(archive_implementation):
     archive, client = _archive()
     day = date(2026, 8, 10)
     for number, records in enumerate([
@@ -581,5 +600,111 @@ def test_repeated_partial_refresh_adds_new_and_updates_same_without_duplicates()
                         refresh_started_at=f"2026-08-1{number}T00:00:00+00:00")
     rows = archive.read_records(start_day=day, end_day=day)
     assert len(rows) == 3
-    assert {r["trace_id"]: r["question"] for r in rows}["one"] == "updated"
+    expected = "DA 생산량 알려줘" if archive_implementation == "ptmore_portal_flask" else "updated"
+    assert {r["trace_id"]: r["question"] for r in rows}["one"] == expected
     assert "delete" not in client.collection.events
+
+
+@pytest.mark.usefixtures("flask_archive_only")
+@pytest.mark.parametrize("snapshot_marker", [False, True])
+def test_flask_shows_standalone_import_without_its_own_scope_marker(snapshot_marker):
+    archive, client = _archive()
+    day = date(2026, 8, 10)
+    row = {
+        "_id": "legacy-import-id", "record_type": "usage_history_record",
+        "source_project": "project-a", "trace_id": "standalone-trace",
+        "usage_date": day.isoformat(), "query_time": "2026-08-10T09:00:00+09:00",
+        "archive_refresh_id": "standalone-refresh", "question": "기존 질문",
+        "refresh_started_at": "2026-08-10T01:00:00+00:00",
+        "archived_at": "2026-08-10T01:00:00+00:00",
+    }
+    client.collection.insert_one(row)
+    if snapshot_marker:
+        marker = archive_module._scope_marker_documents(
+            ("project-a",), start_day=day, end_day=day, refresh_id="legacy-refresh",
+            refresh_started_at="2026-08-10T16:00:00+00:00",
+        )[0]
+        marker.pop("archive_mode")
+        client.collection.insert_one(marker)
+    records = archive.read_records(start_day=day, end_day=day)
+    assert [record["question"] for record in records] == ["기존 질문"]
+    expected_scopes = {("project-a", day)} if snapshot_marker else set()
+    assert archive.covered_scopes(start_day=day, end_day=day) == expected_scopes
+    result = archive.refresh(
+        [_record("standalone-trace", question="나중 조회")],
+        start_day=day, end_day=day, source_projects=("project-a",),
+        refresh_started_at="2026-08-11T00:00:00+00:00",
+    )
+    assert result.upserted_count == 0
+    assert client.collection.documents[row["_id"]] == row
+    assert [entry["trace_id"] for entry in archive.read_records(start_day=day, end_day=day)] == ["standalone-trace"]
+
+
+@pytest.mark.usefixtures("flask_archive_only")
+def test_flask_duplicate_key_is_safe_only_for_the_same_project_and_trace():
+    archive, client = _archive()
+    day = date(2026, 8, 10)
+    row = _record("racing-trace")
+    original_insert = client.collection.insert_one
+
+    def insert_imported_row_first(document):
+        if document.get("trace_id") == row["trace_id"]:
+            original_insert({**document, "question": "Importer's copy"})
+        return original_insert(document)
+
+    client.collection.insert_one = insert_imported_row_first
+    result = archive.refresh([row], start_day=day, end_day=day, source_projects=("project-a",))
+    assert result.upserted_count == 0
+    assert [record["question"] for record in archive.read_records(start_day=day, end_day=day)] == ["Importer's copy"]
+
+    different_row = _record("unrelated-collision")
+    unrelated_id = f"phoenix:{archive_module.usage_record_identity(different_row)}"
+    original_insert({"_id": unrelated_id, "record_type": "unrelated"})
+    with pytest.raises(archive_module.UsageHistoryArchiveError):
+        archive.refresh([different_row], start_day=day, end_day=day, source_projects=("project-a",))
+
+
+@pytest.mark.usefixtures("flask_archive_only")
+def test_flask_preserves_legacy_trace_less_rows_but_only_inserts_known_trace_ids():
+    archive, client = _archive()
+    day = date(2026, 8, 10)
+    client.collection.insert_one({
+        "_id": "existing-no-trace", "source_project": "project-a", "usage_date": day.isoformat(),
+        "query_time": "2026-08-10T09:00:00+09:00", "question": "기존 질문",
+    })
+    result = archive.refresh(
+        [_record("", question="신규 미확인 Trace"), _record("shared"), _record("shared", project="project-b")],
+        start_day=day, end_day=day, source_projects=("project-a", "project-b"),
+    )
+    assert result.upserted_count == 2
+    assert [(row["project"], row["trace_id"]) for row in archive.read_records(start_day=day, end_day=day)] == [
+        ("project-a", ""), ("project-a", "shared"), ("project-b", "shared"),
+    ]
+
+
+@pytest.mark.usefixtures("flask_archive_only")
+def test_flask_reads_legacy_duplicate_trace_once_without_changing_documents():
+    archive, client = _archive()
+    day = date(2026, 8, 10)
+    rows = [
+        {"_id": "first-doc", "source_project": "project-a", "trace_id": "one", "usage_date": day.isoformat(),
+         "query_time": "2026-08-10T09:00:00+09:00", "question": "첫 질문"},
+        {"_id": "second-doc", "source_project": "project-a", "trace_id": "one", "usage_date": day.isoformat(),
+         "query_time": "2026-08-10T10:00:00+09:00", "question": "두 번째 질문"},
+    ]
+    for row in rows:
+        client.collection.insert_one(row)
+    assert [record["question"] for record in archive.read_records(start_day=day, end_day=day)] == ["첫 질문"]
+    assert list(client.collection.documents.values()) == rows
+
+
+@pytest.mark.usefixtures("flask_archive_only")
+def test_flask_closes_coverage_only_after_kst_midnight():
+    archive, _ = _archive()
+    day = date(2026, 8, 10)
+    archive.refresh([], start_day=day, end_day=day, source_projects=("project-a",),
+                    refresh_started_at="2026-08-10T14:59:59+00:00")
+    assert archive.covered_scopes(start_day=day, end_day=day) == set()
+    archive.refresh([], start_day=day, end_day=day, source_projects=("project-a",),
+                    refresh_started_at="2026-08-10T15:00:00+00:00")
+    assert archive.covered_scopes(start_day=day, end_day=day) == {("project-a", day)}

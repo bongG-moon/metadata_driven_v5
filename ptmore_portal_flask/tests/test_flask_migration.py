@@ -489,6 +489,8 @@ def test_private_python_settings_configure_phoenix_and_usage_archive_factories(
         "PTMORE_PHOENIX_ENDPOINT": "https://phoenix.internal.example",
         "PTMORE_PHOENIX_API_KEY": "private-phoenix-key",
         "PTMORE_PHOENIX_PROJECTS_JSON": ["pkg-agent", "pkg-agent-scheduling"],
+        "PTMORE_PHOENIX_SPAN_NAMES_JSON": ["GaiA Input (ChatInput-bNpak)"],
+        "PTMORE_USAGE_HISTORY_WINDOW_DAYS": 28,
     }
     for name in configured_values:
         monkeypatch.delenv(name, raising=False)
@@ -504,7 +506,9 @@ def test_private_python_settings_configure_phoenix_and_usage_archive_factories(
     assert phoenix_config.endpoint == configured_values["PTMORE_PHOENIX_ENDPOINT"]
     assert phoenix_config.api_key == configured_values["PTMORE_PHOENIX_API_KEY"]
     assert phoenix_config.projects == ("pkg-agent", "pkg-agent-scheduling")
+    assert phoenix_config.span_names == ("GaiA Input (ChatInput-bNpak)",)
     assert phoenix_config.is_configured is True
+    assert portal_core._usage_history_window_days() == 28
 
     # This assertion documents that no factory call above touches either
     # Phoenix or MongoDB; configuration parsing is intentionally offline.
@@ -976,6 +980,47 @@ def test_cached_request_never_contacts_phoenix(client, monkeypatch, archive_snap
     response = client.get("/api/dashboard/usage?cache_only=true")
     assert response.status_code == 200
     assert len(response.get_json()["usage_history"]) == 1
+
+
+@pytest.mark.parametrize("days, expected", [("7", 7), ("120", 120), ("0", 21), ("abc", 21)])
+def test_dashboard_and_settings_share_configured_usage_window(client, monkeypatch, archive_snapshot, days, expected):
+    monkeypatch.setenv("PTMORE_USAGE_HISTORY_WINDOW_DAYS", days)
+    response = client.get("/api/dashboard/usage?cache_only=true")
+    assert response.status_code == 200
+    dashboard = response.get_json()["dashboard"]
+    assert dashboard["day_count"] == expected
+    assert len(dashboard["usage_by_day"]) == expected
+    assert dashboard["period_label"] == f"최근 {expected}일"
+    settings = portal_core._normalise_portal_settings({"usage_policy": {"history_window_days": 3}})
+    assert settings["usage_policy"]["history_window_days"] == expected
+
+
+@pytest.mark.parametrize("full_refresh, expected_days", [(False, 2), (True, 7)])
+def test_usage_sync_uses_configured_window_and_rechecks_unclosed_dates(
+    monkeypatch, archive_snapshot, full_refresh, expected_days
+):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("PTMORE_USAGE_HISTORY_WINDOW_DAYS", "7")
+    monkeypatch.setenv("PTMORE_USAGE_HISTORY_MODE", "phoenix")
+    monkeypatch.setattr(portal_core, "_phoenix_usage_config_from_env", lambda: SimpleNamespace(
+        is_configured=True, projects=("test-project",),
+    ))
+    start, end = portal_core._recent_kst_period()
+    covered = {("test-project", start + timedelta(days=i)) for i in range(7)}
+    covered.remove(("test-project", end - timedelta(days=1)))
+    monkeypatch.setattr(portal_core, "_read_recent_usage_archive_snapshot", lambda **kwargs: (archive_snapshot, covered))
+
+    def sync(configuration, *, ranges: list[tuple[date, date]], source_projects):
+        assert ranges == [(end - timedelta(days=expected_days - 1), end)]
+        assert source_projects == ("test-project",)
+        return 0, 0, expected_days
+
+    monkeypatch.setattr(portal_core, "_refresh_usage_archive_ranges", sync)
+    result = portal_core._synchronize_recent_usage_snapshot(full_refresh=full_refresh)
+    assert result["source"]["archive"]["updated_day_count"] == expected_days
+    assert result["source"]["period"]["start"] == start.isoformat()
 
 
 def test_successful_refresh_replaces_cached_response(monkeypatch, archive_snapshot):

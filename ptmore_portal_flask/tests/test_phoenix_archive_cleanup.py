@@ -1,6 +1,5 @@
 """Offline only; no real Phoenix deletion or MongoDB connection."""
 import copy
-import importlib.util
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -20,13 +19,8 @@ def row():
     return {"_id": "phoenix:one", "record_type": "usage_history_record", "source_project": "project",
             "usage_date": "2026-10-14", "query_time": "2026-10-14T10:00:00+09:00",
             "trace_id": "a" * 32, "refresh_started_at": "2026-10-15T12:00:00+09:00",
+            "archived_at": "2026-10-15T12:01:00+09:00",
             "archive_refresh_id": "generation", "question": "retained", "user_id": "1234567"}
-
-
-def marker():
-    return {"_id": "marker", "record_type": "usage_history_scope_marker", "archive_mode": "merge",
-            "source_project": "project", "usage_date": "2026-10-14",
-            "refresh_started_at": "2026-10-16T12:00:00+09:00"}
 
 
 def matches(doc, query):
@@ -53,7 +47,7 @@ class Cursor(list):
 
 
 class Collection:
-    def __init__(self): self.docs = {d["_id"]: d for d in (row(), marker())}
+    def __init__(self): self.docs = {"phoenix:one": row()}
     def find_one(self, query):
         return next((copy.deepcopy(d) for d in self.docs.values() if matches(d, query)), None)
     def find(self, query, projection):
@@ -91,6 +85,7 @@ def run(c, p, **kwargs): return m.process_batch(c, p, ("project",), now=lambda: 
 
 
 def test_confirmed_delete_keeps_mongo_history():
+    # Rows inserted by the standalone importer have no Portal scope marker.
     c, p = Collection(), Phoenix()
     assert run(c, p)["deleted"] == 1
     assert p.deleted == ["relay"]
@@ -99,18 +94,38 @@ def test_confirmed_delete_keeps_mongo_history():
     assert run(c, p) == {"busy": True}
 
 
-@pytest.mark.parametrize("change", ["no_marker", "old_marker", "snapshot", "no_id", "wrong_project", "today", "cutoff"])
-def test_unconfirmed_or_recent_archive_never_deleted(change):
+@pytest.mark.parametrize("removed_field", ["trace_id", "archive_refresh_id", "archived_at", "refresh_started_at"])
+def test_incomplete_archive_row_never_deleted(removed_field):
     c, p = Collection(), Phoenix()
-    if change == "no_marker": c.docs.pop("marker")
-    if change == "old_marker": c.docs["marker"]["refresh_started_at"] = "2026-10-13T00:00:00Z"
-    if change == "snapshot": c.docs["marker"].pop("archive_mode")
-    if change == "no_id": c.docs["phoenix:one"]["trace_id"] = ""
-    if change == "wrong_project": c.docs["phoenix:one"]["source_project"] = "other"
-    if change in ("today", "cutoff"):
-        c.docs["phoenix:one"]["usage_date"] = "2026-10-18" if change == "today" else "2026-10-16"
+    del c.docs["phoenix:one"][removed_field]
+    assert run(c, p)["skipped"] == 1
+    assert not p.deleted
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("source_project", "other"),
+    ("trace_id", "0" * 32),
+    ("usage_date", "2026-10-13"),
+    ("refresh_started_at", "2026-10-14T09:00:00+09:00"),
+    ("archived_at", "2026-10-15T11:00:00+09:00"),
+])
+def test_unconfirmed_archive_never_deleted(field, value):
+    c, p = Collection(), Phoenix()
+    c.docs["phoenix:one"][field] = value
     run(c, p)
     assert not p.deleted
+
+
+@pytest.mark.parametrize("day", ["2026-10-16", "2026-10-17", "2026-10-18"])
+def test_recent_kst_dates_never_deleted(day):
+    c, p = Collection(), Phoenix()
+    c.docs["phoenix:one"].update(
+        usage_date=day, query_time=f"{day}T00:00:00+09:00",
+        refresh_started_at=NOW.isoformat(), archived_at=NOW.isoformat(),
+    )
+    run(c, p)
+    assert not p.deleted
+    assert p.reads == 0
 
 
 @pytest.mark.parametrize("end", ["2026-10-16T00:00:00+09:00", "2026-10-15T13:00:00+09:00"])
@@ -118,6 +133,13 @@ def test_crossing_cutoff_or_changed_since_archive_preserved(end):
     c, p = Collection(), Phoenix()
     p.value["endTime"] = end
     run(c, p)
+    assert not p.deleted
+
+
+def test_trace_lookup_result_must_match_exact_archive_trace_id():
+    c, p = Collection(), Phoenix()
+    p.value["traceId"] = "b" * 32
+    assert run(c, p)["skipped"] == 1
     assert not p.deleted
 
 
@@ -139,15 +161,67 @@ def test_uncertain_survives_archive_replacement():
     assert c.docs["phoenix:one"]["phoenix_cleanup_status"] == "uncertain"
 
 
-def test_archive_changes_during_phoenix_read_stop_delete():
+@pytest.mark.parametrize("changed_on_read", [1, 2])
+def test_archive_changes_during_phoenix_read_stop_delete(changed_on_read):
     c, p = Collection(), Phoenix()
     original = p.trace
     def changed(*args):
-        c.docs["phoenix:one"]["archive_refresh_id"] = "changed"
-        return original(*args)
+        trace = original(*args)
+        if p.reads == changed_on_read:
+            c.docs["phoenix:one"]["archive_refresh_id"] = "changed"
+        return trace
     p.trace = changed
     with pytest.raises(RuntimeError): run(c, p)
     assert not p.deleted
+
+
+@pytest.mark.parametrize(("node_id", "trace_project_id"), [("other", "expected"), ("expected", "other")])
+def test_phoenix_trace_lookup_requires_matching_project_ids(monkeypatch, node_id, trace_project_id):
+    client = m.PhoenixClient(SimpleNamespace(api_key="test"))
+    client.projects["project"] = "expected"
+    def query(document, variables):
+        assert "project { id }" in document
+        assert variables["project"] == "expected"
+        return {"node": {"id": node_id, "trace": {"project": {"id": trace_project_id}}}}
+    monkeypatch.setattr(client, "query", query)
+    try:
+        with pytest.raises(RuntimeError):
+            client.trace("project", "a" * 32)
+    finally:
+        client.close()
+
+
+def test_background_uses_primary_majority_reads_and_durable_intents(monkeypatch):
+    import pymongo
+
+    requested = {}
+    def get_collection(name, **options):
+        requested.update(options)
+        assert name == "archive"
+        return "archive collection"
+
+    db = SimpleNamespace(get_collection=get_collection)
+    class Mongo:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def __getitem__(self, name): return db
+
+    mongo = Mongo()
+    monkeypatch.setattr(pymongo, "MongoClient", lambda *args, **kwargs: mongo)
+    monkeypatch.setattr(m, "PhoenixClient", lambda config: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(m, "process_batch", lambda collection, *args: {"collection": collection})
+    gate = threading.Lock()
+    gate.acquire()
+    monkeypatch.setattr(m, "_gate", gate)
+    monkeypatch.setattr(m, "_next_launch", 0)
+
+    m._background(SimpleNamespace(projects=("project",)),
+                  SimpleNamespace(uri="example", database="db", collection="archive"))
+
+    assert requested["read_preference"] == pymongo.ReadPreference.PRIMARY
+    assert requested["read_concern"].level == "majority"
+    assert requested["write_concern"].document["w"] == "majority"
+    assert not gate.locked()
 
 
 def test_budget_stops_before_delete():

@@ -183,9 +183,9 @@ function portalRequestHeaders(headers = {}) {
 function emptyUsageDashboard(message = "사용 이력을 아직 조회하지 않았습니다.") {
   return {
     unavailable: true,
-    period_label: "최근 3주",
+    period_label: "집계 기간 확인 중",
     range_label: "사용 이력 확인 전",
-    day_count: 21,
+    day_count: 0,
     cumulative_user_count: 0,
     total_chat_count: 0,
     kpis: [
@@ -234,9 +234,10 @@ function usageArchiveDisplayDetail(source) {
     ? `${updatedDayCount}개 일자`
     : "선택 일자";
   if (archive.full_refresh === true) {
-    return `MongoDB 최근 3주 캐시를 갱신하고 Phoenix 전체 범위를 다시 조회했습니다 (${updatedDayLabel}).`;
+    const insertedCount = Number(archive.upserted_count) || 0;
+    return `Phoenix 전체 조회 ${updatedDayLabel} · MongoDB 신규 저장 ${insertedCount.toLocaleString()}건`;
   }
-  return `MongoDB 최근 3주 캐시를 먼저 표시하고 Phoenix ${updatedDayLabel}만 갱신했습니다.`;
+  return `MongoDB 보관 이력을 표시하고 Phoenix ${updatedDayLabel}를 갱신했습니다.`;
 }
 
 function usageRecordDate(record) {
@@ -345,6 +346,8 @@ function renderDashboardSourceStatus() {
   const archive = source.archive && typeof source.archive === "object" ? source.archive : {};
   const hasFullRefreshResult = archive.full_refresh === true;
   const fullRefreshInProgress = Boolean(state.dashboardUsageFullRefreshing);
+  const dayCount = Number(state.portal?.dashboard?.day_count);
+  const periodLabel = dayCount > 0 ? `최근 ${dayCount}일` : "전체 기간";
   const supportDetails = [];
   if (archiveDetail) supportDetails.push(archiveDetail);
   else if (sourceDetail) supportDetails.push(sourceDetail);
@@ -367,17 +370,17 @@ function renderDashboardSourceStatus() {
     fullRefresh.disabled = !canRefreshAll;
     fullRefresh.classList.toggle("is-loading", fullRefreshInProgress);
     fullRefresh.setAttribute("aria-busy", String(fullRefreshInProgress));
-    fullRefresh.title = "관리자만 Phoenix 최근 3주 이력을 전체 다시 조회할 수 있습니다.";
+    fullRefresh.title = "관리자만 Phoenix 이력을 전체 다시 조회할 수 있습니다.";
     fullRefresh.textContent = fullRefreshInProgress
-      ? "최근 3주 전체 새로고침 중…"
-      : "↻ 최근 3주 전체 새로고침";
+      ? "전체 새로고침 중…"
+      : dayCount > 0 ? `↻ ${periodLabel} 전체 새로고침` : "↻ 전체 기간 새로고침";
   }
 
   if (fullRefreshInProgress) {
     container.classList.add("is-loading");
     icon.innerHTML = svgIcon("clock");
-    title.textContent = "최근 3주 전체 새로고침 중";
-    detail.textContent = "Phoenix 최근 3주 이력을 다시 조회해 MongoDB 캐시를 갱신하고 있습니다. 기존 집계는 완료될 때까지 유지됩니다.";
+    title.textContent = "전체 기간 새로고침 중";
+    detail.textContent = `Phoenix 이력을 다시 조회하고 있습니다 (${periodLabel}).`;
     return;
   }
 
@@ -392,11 +395,11 @@ function renderDashboardSourceStatus() {
     container.classList.add("is-live");
     icon.innerHTML = svgIcon("check");
     title.textContent = hasFullRefreshResult
-      ? "최근 3주 전체 새로고침 완료"
+      ? "전체 기간 새로고침 완료"
       : archiveDetail
         ? "MongoDB 캐시 + Phoenix 선택 갱신"
         : `${sourceLabel} 실시간 사용 이력`;
-    detail.textContent = supportDetails.join(" · ") || "최근 3주 사용 이력을 Phoenix에서 조회했습니다.";
+    detail.textContent = supportDetails.join(" · ") || "사용 이력을 Phoenix에서 조회했습니다.";
     return;
   }
   if (usage.state === "error") {
@@ -410,7 +413,7 @@ function renderDashboardSourceStatus() {
     container.classList.add("is-loading");
     icon.innerHTML = svgIcon("clock");
     title.textContent = "Phoenix 사용 이력 조회 중";
-    detail.textContent = "최근 3주 이력을 조회하고 있습니다. 조회가 끝나면 실제 집계 결과로 표시됩니다.";
+    detail.textContent = "집계 기간의 이력을 조회하고 있습니다.";
     return;
   }
   container.classList.add("is-idle");
@@ -513,16 +516,16 @@ async function refreshDashboardUsageFull() {
     const payload = await response.json().catch(() => null);
     if (!response.ok) {
       const fallback = response.status === 503
-        ? "Phoenix 최근 3주 사용 이력을 전체 새로고침할 수 없습니다. 연결 설정을 확인한 뒤 다시 시도해 주세요."
-        : "최근 3주 사용 이력을 전체 새로고침하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+        ? "Phoenix 이력을 전체 새로고침할 수 없습니다. 연결 설정을 확인한 뒤 다시 시도해 주세요."
+        : "사용 이력을 전체 새로고침하지 못했습니다. 잠시 후 다시 시도해 주세요.";
       throw new Error(errorMessageForAdminResponse(response.status, payload, fallback));
     }
 
     applyDashboardUsagePayload(payload);
-    showToast(payload.source?.status === "cached" ? payload.source.detail : "최근 3주 사용 이력을 전체 새로고침했습니다.");
+    showToast(payload.source?.status === "cached" ? payload.source.detail : "사용 이력을 전체 새로고침했습니다.");
   } catch (error) {
     console.error("dashboard usage full refresh failed", error);
-    showToast(error?.message || "최근 3주 사용 이력을 전체 새로고침하지 못했습니다.");
+    showToast(error?.message || "사용 이력을 전체 새로고침하지 못했습니다.");
   } finally {
     state.dashboardUsageFullRefreshing = false;
     renderDashboard();
@@ -1092,14 +1095,16 @@ function downloadActiveUsers() {
     if (/^[\s]*[=+@-]/.test(text)) text = "'" + text;
     return '"' + text.replaceAll('"', '""') + '"';
   };
-  const rows = [["집계기간", "사번", "이름", "사용 일수", "사용 일자", "전체 채팅 건수", "일평균 채팅(21일)", "사용일 평균 채팅"]];
+  const dayCount = Number(dashboard.day_count);
+  const dailyAverageLabel = dayCount > 0 ? `일평균 채팅(${dayCount}일)` : "일평균 채팅";
+  const rows = [["집계기간", "사번", "이름", "사용 일수", "사용 일자", "전체 채팅 건수", dailyAverageLabel, "사용일 평균 채팅"]];
   for (const user of dashboard.active_users || []) rows.push([
     dashboard.range_label, user.employee_id, user.user_name, user.distinct_days,
     (user.usage_dates || []).join("; "), user.chat_count, user.daily_average, user.usage_day_average,
   ]);
   const url = URL.createObjectURL(new Blob(["\ufeff" + rows.map(row => row.map(cell).join(",")).join("\r\n")], {type: "text/csv;charset=utf-8"}));
   const link = document.createElement("a");
-  link.href = url; link.download = "ptmore_active_users_21days.csv";
+  link.href = url; link.download = dayCount > 0 ? `ptmore_active_users_${dayCount}days.csv` : "ptmore_active_users.csv";
   document.body.appendChild(link); link.click(); link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -1115,7 +1120,8 @@ function renderDashboard() {
     ? dashboard.active_user_rule
     : { min_distinct_days: 0, min_chat_count: 0 };
 
-  $("#dashboard-period").textContent = dashboard.period_label || "최근 3주";
+  const periodLabel = dashboard.period_label || "집계 기간 확인 중";
+  $("#dashboard-period").textContent = periodLabel;
   $("#dashboard-range").textContent = dashboard.range_label || "사용 이력 확인 전";
   $("#kpi-grid").innerHTML = kpis
     .map((item, index) => `
@@ -1128,10 +1134,17 @@ function renderDashboard() {
 
   $("#usage-total").textContent = dashboard.unavailable
     ? "집계 대기"
-    : `최근 21일 · ${Number(dashboard.total_chat_count || 0).toLocaleString()}건`;
+    : `${periodLabel} · ${Number(dashboard.total_chat_count || 0).toLocaleString()}건`;
   $("#usage-chart").innerHTML = renderCombinedCharts(dashboard.usage_charts);
   bindChartTooltips();
   $("#active-user-download").disabled = Boolean(dashboard.unavailable);
+  const averagePeriod = $("#active-user-average-period");
+  if (averagePeriod) {
+    const dayCount = Number(dashboard.day_count);
+    averagePeriod.textContent = dayCount > 0
+      ? `최근 ${dayCount}일 기준 · 일평균은 전체 채팅 건수 ÷ ${dayCount}일입니다.`
+      : "일평균은 전체 채팅 건수 ÷ 집계 일수입니다.";
+  }
 
   $("#active-user-summary").innerHTML = `
     <div class="active-user-number"><strong>${dashboard.unavailable ? "—" : Number(dashboard.active_user_count || 0)}</strong><span>명</span></div>
@@ -2584,7 +2597,7 @@ async function saveUsagePolicy(form) {
     applyAdminSettingsToPortal(state.adminSettings);
     // Re-read the complete server-side Phoenix window after changing the
     // policy.  Rebuilding from the recent table would drop zero-usage dates
-    // and turn a 21-day chart into a shorter, misleading period.
+    // and turn the configured period into a shorter, misleading one.
     await loadDashboardUsage({ notifyOnError: true });
     renderSettings();
     showToast("활성 사용자 기준을 저장했습니다.");
@@ -2892,7 +2905,6 @@ function renderSettings() {
     : (settings.usage_policy || {
     active_user_min_distinct_days: 3,
     active_user_min_chat_count: 10,
-    history_window_days: 21,
     });
   const admins = displayedAdministrators();
   const apiItems = metadataConnectionItems();
@@ -2937,7 +2949,9 @@ function renderSettings() {
   }
   $("#active-user-min-days").value = usagePolicy.active_user_min_distinct_days;
   $("#active-user-min-chats").value = usagePolicy.active_user_min_chat_count;
-  $("#active-policy-summary").textContent = `최근 ${usagePolicy.history_window_days}일 중 서로 다른 일자 ${usagePolicy.active_user_min_distinct_days}일 이상, 누적 채팅 ${usagePolicy.active_user_min_chat_count}건 이상 사용자를 활성 사용자로 집계합니다.`;
+  const policyDays = Number(usagePolicy.history_window_days || state.portal?.dashboard?.day_count);
+  const policyPeriod = policyDays > 0 ? `최근 ${policyDays}일` : "집계 기간";
+  $("#active-policy-summary").textContent = `${policyPeriod} 중 서로 다른 일자 ${usagePolicy.active_user_min_distinct_days}일 이상, 누적 채팅 ${usagePolicy.active_user_min_chat_count}건 이상 사용자를 활성 사용자로 집계합니다.`;
 
   const callerInput = $("#gaia-api-caller-employee-id");
   if (callerInput && document.activeElement !== callerInput) {

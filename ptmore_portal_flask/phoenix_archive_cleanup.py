@@ -1,6 +1,6 @@
 """Bounded, best-effort Phoenix cleanup after successful archive writes.
 
-Never deletes MongoDB rows. Only completed, merge-mode archive scopes qualify.
+Never deletes MongoDB rows. A majority-confirmed usage record is required.
 Threads are started on demand, not at import/WSGI startup; a Mongo lease covers
 multiple web processes. An interrupted/ambiguous delete requires review rather
 than an automatic destructive retry. No credentials or questions are logged.
@@ -30,7 +30,7 @@ _next_launch = 0.0
 
 TRACE_QUERY = """query($project: ID!, $trace: ID!) {
  node(id: $project) { ... on Project { id trace(traceId: $trace) {
- id traceId startTime endTime
+ id traceId startTime endTime project { id }
  } } }
 }"""
 DELETE_QUERY = """mutation($ids: [ID!]!) { deleteTraces(traceIds: $ids) { __typename } }"""
@@ -52,34 +52,36 @@ def cutoff_for(now):
     return datetime.combine(now.astimezone(KST).date() - timedelta(days=2), time.min, KST)
 
 
-def archive_confirmed(row, marker, projects, cutoff):
+def archive_confirmed(row, projects, cutoff):
+    """Validate an individual archive row, including standalone imports."""
+    if not row:
+        return False
     try:
+        occurred = parse_time(row["query_time"])
+        fetched = parse_time(row["refresh_started_at"])
+        archived = parse_time(row["archived_at"])
         return bool(
-            row and row.get("record_type") == "usage_history_record"
+            row.get("_id") and row.get("record_type") == "usage_history_record"
             and row.get("source_project") in projects
             and re.fullmatch(r"[0-9a-fA-F]{32}", row.get("trace_id", ""))
             and int(row["trace_id"], 16) != 0
             and row.get("archive_refresh_id")
-            and marker and marker.get("archive_mode") == "merge"
-            and marker.get("record_type") == "usage_history_scope_marker"
-            and marker.get("source_project") == row["source_project"]
-            and marker.get("usage_date") == row["usage_date"]
-            and parse_time(row["query_time"]).astimezone(KST).date().isoformat() == row["usage_date"]
-            and parse_time(row["query_time"]) < cutoff
-            and parse_time(row["query_time"]) <= parse_time(row["refresh_started_at"])
-            <= parse_time(marker["refresh_started_at"])
+            and occurred.astimezone(KST).date().isoformat() == row["usage_date"]
+            and occurred < cutoff
+            and occurred <= fetched <= archived
         )
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, OverflowError):
         return False
 
 
 def trace_confirmed(trace, row, cutoff):
     try:
         start, end = parse_time(trace["startTime"]), parse_time(trace["endTime"])
-        return bool(trace["id"] and trace["traceId"].lower() == row["trace_id"].lower()
+        return bool(isinstance(trace["id"], str) and trace["id"].strip()
+                    and trace["traceId"] == row["trace_id"]
                     and start <= parse_time(row["query_time"]) <= end < cutoff
                     and end <= parse_time(row["refresh_started_at"]))
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, OverflowError):
         return False
 
 
@@ -114,9 +116,15 @@ class PhoenixClient:
                 api_key=self.config.api_key, timeout_seconds=REQUEST_TIMEOUT, http_session=self.session)
         project_id = self.projects[project]
         node = self.query(TRACE_QUERY, {"project": project_id, "trace": trace_id}).get("node")
-        if not node or node.get("id") != project_id or "trace" not in node:
+        if not isinstance(node, dict) or node.get("id") != project_id or "trace" not in node:
             raise RuntimeError("Project-scoped trace lookup failed")
-        return node["trace"]
+        trace = node["trace"]
+        if trace is None:
+            return None
+        trace_project = trace.get("project") if isinstance(trace, dict) else None
+        if not isinstance(trace_project, dict) or trace_project.get("id") != project_id:
+            raise RuntimeError("Phoenix trace project verification failed")
+        return trace
 
     def delete(self, relay_id):
         if not isinstance(self.query(DELETE_QUERY, {"ids": [relay_id]}).get("deleteTraces"), dict):
@@ -150,17 +158,16 @@ def process_batch(collection, phoenix, projects, *, now=utcnow, clock=monotonic)
         return collection.find_one({"_id": LOCK_ID, "owner": owner,
             "lease_until": {"$gt": now() + timedelta(seconds=2 * REQUEST_TIMEOUT + 5)}})
 
-    def marker_for(row):
-        return collection.find_one({"record_type": "usage_history_scope_marker",
-            "source_project": row.get("source_project"), "usage_date": row.get("usage_date")})
-
     def record_status(row, status):
-        # Separate durable state survives archive.refresh replacing the data row.
+        # Keep the deletion intent independently of usage-row bookkeeping.
         collection.update_one({"_id": "__phoenix_cleanup_state__:" + str(row["_id"])},
             {"$set": {"record_type": "phoenix_cleanup_control", "status": status,
                       "checked_at": now()}}, upsert=True)
-        result = collection.update_one({"_id": row["_id"], "refresh_started_at": row["refresh_started_at"],
-                                        "archive_refresh_id": row["archive_refresh_id"]},
+        identity = {key: row[key] for key in (
+            "_id", "record_type", "source_project", "trace_id", "usage_date", "query_time",
+            "archive_refresh_id", "refresh_started_at", "archived_at",
+        )}
+        result = collection.update_one(identity,
             {"$set": {"phoenix_cleanup_status": status, "phoenix_cleanup_checked_at": now()}})
         if result.matched_count != 1:
             raise RuntimeError("Archive changed during cleanup")
@@ -172,8 +179,7 @@ def process_batch(collection, phoenix, projects, *, now=utcnow, clock=monotonic)
             "phoenix_cleanup_status": {"$nin": ["deleted", "missing", "uncertain", "requested"]},
             "$or": [{"phoenix_cleanup_checked_at": {"$exists": False}},
                      {"phoenix_cleanup_checked_at": {"$lt": current - timedelta(minutes=15)}}]},
-            {"_id": 1, "record_type": 1, "source_project": 1, "usage_date": 1, "trace_id": 1,
-             "query_time": 1, "refresh_started_at": 1, "archive_refresh_id": 1}).limit(MAX_RECORDS)
+            {"_id": 1}).limit(MAX_RECORDS)
         for candidate in candidates:
             if clock() - started >= TIME_BUDGET or not owns_lease():
                 break
@@ -183,7 +189,7 @@ def process_batch(collection, phoenix, projects, *, now=utcnow, clock=monotonic)
                 collection.update_one({"_id": candidate["_id"]}, {"$set": {
                     "phoenix_cleanup_status": previous["status"], "phoenix_cleanup_checked_at": now()}})
                 continue
-            if not archive_confirmed(row, marker_for(candidate), projects, cutoff):
+            if not archive_confirmed(row, projects, cutoff):
                 summary["skipped"] += 1
                 # Incomplete rows are never deleted; avoid blocking later candidates.
                 collection.update_one({"_id": candidate["_id"]},
@@ -198,14 +204,15 @@ def process_batch(collection, phoenix, projects, *, now=utcnow, clock=monotonic)
                 record_status(row, "skipped")
                 summary["skipped"] += 1
                 continue
-            # Check both durable archive and Phoenix again immediately before deletion.
-            if collection.find_one({"_id": row["_id"]}) != row or not archive_confirmed(row, marker_for(row), projects, cutoff):
-                raise RuntimeError("Archive changed before deletion")
+            # Check both Phoenix and the durable archive again before deletion.
             latest = phoenix.trace(row["source_project"], row["trace_id"])
             if latest != trace or not trace_confirmed(latest, row, cutoff):
                 record_status(row, "skipped")
                 summary["skipped"] += 1
                 continue
+            latest_row = collection.find_one({"_id": row["_id"]})
+            if latest_row != row or not archive_confirmed(latest_row, projects, cutoff):
+                raise RuntimeError("Archive changed before deletion")
             if clock() - started >= TIME_BUDGET or not owns_lease():
                 break
             record_status(row, "requested")  # crash/timeout: never blindly retry
@@ -226,33 +233,46 @@ def process_batch(collection, phoenix, projects, *, now=utcnow, clock=monotonic)
             "finished_at": now(), "summary": summary}})
 
 
+def cleanup_enabled() -> bool:
+    return get_setting("PTMORE_PHOENIX_ARCHIVE_CLEANUP_ENABLED", "true").lower() == "true"
+
+
+def run_cleanup_batch(phoenix_config, archive_config):
+    """Run the shared, bounded Phoenix cleanup batch in the current thread."""
+    from pymongo import MongoClient, ReadPreference
+    from pymongo.read_concern import ReadConcern
+    from pymongo.write_concern import WriteConcern
+
+    with MongoClient(archive_config.uri, serverSelectionTimeoutMS=5000,
+                     connectTimeoutMS=5000, socketTimeoutMS=10000, tz_aware=True) as client:
+        # Confirm archive data on the primary after majority commit. Persist
+        # leases and delete intents with the same durability across failover.
+        collection = client[archive_config.database].get_collection(
+            archive_config.collection, read_preference=ReadPreference.PRIMARY,
+            read_concern=ReadConcern("majority"), write_concern=WriteConcern(w="majority", wtimeout=8000),
+        )
+        phoenix = PhoenixClient(phoenix_config)
+        try:
+            return process_batch(collection, phoenix, phoenix_config.projects)
+        finally:
+            phoenix.close()
+
+
 def _background(phoenix_config, archive_config):
     global _next_launch
-    client = phoenix = None
     try:
-        from pymongo import MongoClient
-        client = MongoClient(archive_config.uri, serverSelectionTimeoutMS=5000,
-                             connectTimeoutMS=5000, socketTimeoutMS=10000, tz_aware=True)
-        phoenix = PhoenixClient(phoenix_config)
-        result = process_batch(client[archive_config.database][archive_config.collection],
-                               phoenix, phoenix_config.projects)
+        result = run_cleanup_batch(phoenix_config, archive_config)
         logger.info("Phoenix archived-trace cleanup: %s", result)
     except Exception as exc:
         logger.warning("Phoenix archived-trace cleanup stopped (%s); archive retained", type(exc).__name__)
     finally:
-        try:
-            if phoenix is not None:
-                phoenix.close()
-            if client is not None:
-                client.close()
-        finally:
-            _next_launch = monotonic() + COOLDOWN_SECONDS
-            _gate.release()
+        _next_launch = monotonic() + COOLDOWN_SECONDS
+        _gate.release()
 
 
 def schedule_cleanup(phoenix_config, archive_config):
     """No network or DB work on the request thread. No queue can accumulate."""
-    if get_setting("PTMORE_PHOENIX_ARCHIVE_CLEANUP_ENABLED", "true").lower() != "true":
+    if not cleanup_enabled():
         return False
     if not phoenix_config.is_configured or not archive_config.is_configured:
         return False

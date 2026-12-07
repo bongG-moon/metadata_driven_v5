@@ -42,6 +42,7 @@ _RUNTIME_SETTING_NAMES = (
     "PTMORE_PHOENIX_TIMEOUT_SECONDS",
     "PTMORE_PHOENIX_FILTER_CONDITION",
     "PTMORE_PHOENIX_SPAN_NAME_PREFIX",
+    "PTMORE_PHOENIX_SPAN_NAMES_JSON",
 )
 
 # These queries intentionally select only what the Portal dashboard needs.
@@ -110,6 +111,8 @@ class PhoenixUsageConfig:
     primary environment variable is ``PTMORE_PHOENIX_PROJECTS_JSON`` and
     accepts a JSON list, for example ``[\"project-a\", \"project-b\"]``.
     A comma-separated value is also accepted for a simple local setup.
+    ``PTMORE_PHOENIX_SPAN_NAMES_JSON`` sets exact span names when supplied.
+    Deployments without that setting continue using the configured prefix.
     """
 
     endpoint: str = ""
@@ -119,6 +122,7 @@ class PhoenixUsageConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     filter_condition: str = DEFAULT_FILTER_CONDITION
     span_name_prefix: str = DEFAULT_SPAN_NAME_PREFIX
+    span_names: tuple[str, ...] = ()
 
     @property
     def is_configured(self) -> bool:
@@ -161,14 +165,14 @@ class PhoenixUsageConfig:
             errors.append("PTMORE_PHOENIX_TIMEOUT_SECONDS 값")
         if not self.filter_condition.strip():
             errors.append("PTMORE_PHOENIX_FILTER_CONDITION")
-        if not self.span_name_prefix.strip():
+        if not self.span_names and not self.span_name_prefix.strip():
             errors.append("PTMORE_PHOENIX_SPAN_NAME_PREFIX")
         return tuple(errors)
 
     @classmethod
     def from_env(
         cls,
-        environ: Mapping[str, str] | None = None,
+        environ: Mapping[str, Any] | None = None,
     ) -> "PhoenixUsageConfig":
         """Build configuration from environment variables without contacting Phoenix.
 
@@ -209,6 +213,7 @@ class PhoenixUsageConfig:
                 str(values.get("PTMORE_PHOENIX_SPAN_NAME_PREFIX", "")).strip()
                 or DEFAULT_SPAN_NAME_PREFIX
             ),
+            span_names=_parse_span_names(values.get("PTMORE_PHOENIX_SPAN_NAMES_JSON")),
         )
 
 
@@ -355,6 +360,7 @@ def extract_input_info(attributes_value: Any) -> dict[str, str]:
         raw_input = _nested(attributes, "input", "value")
     payload = _as_mapping(raw_input)
     metadata = _as_mapping(payload.get("metadata"))
+    attribute_metadata = _as_mapping(attributes.get("metadata"))
 
     question = _first_text(
         payload.get("input_value"),
@@ -362,7 +368,7 @@ def extract_input_info(attributes_value: Any) -> dict[str, str]:
         payload.get("query"),
         payload.get("message"),
     )
-    if not question and isinstance(raw_input, str):
+    if not question and not payload and isinstance(raw_input, str):
         # A few legacy input spans carry a plain question rather than JSON.
         question = raw_input.strip()
 
@@ -370,13 +376,13 @@ def extract_input_info(attributes_value: Any) -> dict[str, str]:
         metadata.get("platform"),
         payload.get("platform"),
         attributes.get("metadata.platform"),
-        _nested(attributes, "metadata", "platform"),
+        attribute_metadata.get("platform"),
     )
     user_id = _first_text(
         metadata.get("user_id"),
         payload.get("user_id"),
         attributes.get("metadata.user_id"),
-        _nested(attributes, "metadata", "user_id"),
+        attribute_metadata.get("user_id"),
         attributes.get("a2a.user_id"),
         _nested(attributes, "a2a", "user_id"),
         attributes.get("user.id"),
@@ -427,6 +433,7 @@ def fetch_recent_usage(
                     start_day=start_day,
                     end_day=end_day,
                     span_name_prefix=config.span_name_prefix,
+                    span_names=config.span_names,
                     project=configured_project,
                 )
             )
@@ -513,6 +520,10 @@ def _fetch_project_spans(
     after: str | None = None
     seen_cursors: set[str] = set()
     spans: list[Mapping[str, Any]] = []
+    filter_condition = config.filter_condition
+    if config.span_names:
+        name_filter = " or ".join(f"name == {name!r}" for name in config.span_names)
+        filter_condition = f"({filter_condition}) and ({name_filter})"
 
     while True:
         body = _post_graphql(
@@ -525,13 +536,13 @@ def _fetch_project_spans(
                 "first": config.page_size,
                 "after": after,
                 "timeRange": kst_day_bounds(start_day, end_day),
-                "filterCondition": config.filter_condition,
+                "filterCondition": filter_condition,
             },
             timeout_seconds=config.timeout_seconds,
         )
         data = body.get("data")
         project = data.get("node") if isinstance(data, Mapping) else None
-        if not isinstance(project, Mapping):
+        if not isinstance(project, Mapping) or project.get("id") != project_id:
             raise PhoenixUsageError(f"Phoenix project was not found: {project_id}")
         connection = project.get("spans")
         if not isinstance(connection, Mapping):
@@ -546,7 +557,9 @@ def _fetch_project_spans(
                 spans.append(node)
 
         page_info = connection.get("pageInfo")
-        if not isinstance(page_info, Mapping) or not page_info.get("hasNextPage"):
+        if not isinstance(page_info, Mapping) or not isinstance(page_info.get("hasNextPage"), bool):
+            raise PhoenixUsageError("Phoenix pagination metadata is invalid.")
+        if not page_info["hasNextPage"]:
             return spans
         next_cursor = page_info.get("endCursor")
         if not isinstance(next_cursor, str) or not next_cursor:
@@ -564,28 +577,30 @@ def _records_from_spans(
     end_day: date,
     span_name_prefix: str,
     project: str,
+    span_names: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
     prefix = str(span_name_prefix or "").strip()
-    if not prefix:
+    if not span_names and not prefix:
         raise PhoenixUsageError("Phoenix span name prefix is empty.")
 
-    traces: dict[str, dict[str, str]] = {}
+    traces: dict[str | int, dict[str, str]] = {}
     for index, span in enumerate(spans):
-        if not _matches_span_name(span, prefix):
+        if not _matches_span_name(span, prefix, span_names):
             continue
         try:
             query_time = _start_time(span.get("startTime"))
         except (TypeError, ValueError):
-            # One corrupt trace must not make the last three weeks disappear.
+            # Ignore a malformed span timestamp within the requested period.
             continue
         if query_time.date() < start_day or query_time.date() > end_day:
             continue
 
         context = span.get("context")
         trace_id = context.get("traceId") if isinstance(context, Mapping) else None
-        trace_key = str(trace_id).strip() if trace_id is not None else ""
-        if not trace_key:
-            trace_key = f"__span_without_trace_id_{index}"
+        trace_id = trace_id.strip() if isinstance(trace_id, str) else ""
+        if span_names and not trace_id:
+            continue  # No stable identity for exact-name archival.
+        trace_key = trace_id or index
 
         info = extract_input_info(span.get("attributes"))
         row = {
@@ -594,7 +609,7 @@ def _records_from_spans(
             "user_id": info["user_id"],
             "question": info["question"],
             "project": str(project),
-            "trace_id": trace_key if not trace_key.startswith("__span_") else "",
+            "trace_id": trace_id,
         }
         existing = traces.get(trace_key)
         if existing is None or row["query_time"] < existing["query_time"]:
@@ -684,9 +699,13 @@ def _start_time(value: Any) -> datetime:
     return parsed.astimezone(KST)
 
 
-def _matches_span_name(span: Mapping[str, Any], prefix: str) -> bool:
+def _matches_span_name(
+    span: Mapping[str, Any], prefix: str, span_names: tuple[str, ...] = ()
+) -> bool:
     name = span.get("name")
-    return isinstance(name, str) and name.strip().startswith(prefix)
+    if not isinstance(name, str):
+        return False
+    return name in span_names if span_names else name.strip().startswith(prefix)
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -750,7 +769,23 @@ def _parse_projects(value: Any) -> tuple[str, ...]:
     return tuple(projects)
 
 
-def _first_nonempty(values: Mapping[str, str], *names: str) -> str:
+def _parse_span_names(value: Any) -> tuple[str, ...]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ()
+    error = "PTMORE_PHOENIX_SPAN_NAMES_JSON must be a non-empty JSON list of span names."
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise PhoenixUsageError(error) from exc
+    if not isinstance(value, (list, tuple)) or not value:
+        raise PhoenixUsageError(error)
+    if any(not isinstance(name, str) or not name.strip() for name in value):
+        raise PhoenixUsageError(error)
+    return tuple(dict.fromkeys(name.strip() for name in value))
+
+
+def _first_nonempty(values: Mapping[str, Any], *names: str) -> str:
     for name in names:
         value = str(values.get(name, "")).strip()
         if value:
@@ -800,8 +835,6 @@ def _validate_config(config: PhoenixUsageConfig) -> None:
     # Validate early so a bad endpoint is not reported as an opaque request error.
     graphql_url(config.endpoint)
     authorization_header(config.api_key)
-    if not str(config.span_name_prefix or "").strip():
-        raise PhoenixUsageError("Phoenix span name prefix is empty.")
     if not 1 <= config.page_size <= 1000:
         raise PhoenixUsageError("Phoenix page size must be between 1 and 1000.")
     if config.timeout_seconds <= 0:

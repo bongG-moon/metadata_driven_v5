@@ -88,11 +88,11 @@
           <div class="intro-row">
             <div>
               <p class="section-kicker">OPERATIONS OVERVIEW</p>
-              <h2>최근 3주간의 질문 기반 활용 현황입니다.</h2>
+              <h2>질문 기반 활용 현황</h2>
               <p class="subcopy">사번·질문·일자 이력을 기준으로 사용자와 채팅 건수를 집계합니다.</p>
             </div>
             <div class="period-summary" aria-label="대시보드 집계 기간">
-              <strong id="dashboard-period">최근 21일</strong>
+              <strong id="dashboard-period">집계 기간 확인 중</strong>
               <span id="dashboard-range">사용 이력 확인 전</span>
             </div>
           </div>
@@ -106,8 +106,8 @@
             <button class="dashboard-refresh-button" id="dashboard-source-retry" type="button" data-refresh-dashboard-usage disabled>
               <span aria-hidden="true">↻</span> 사용 이력 새로고침
             </button>
-            <button class="dashboard-full-refresh-button" id="dashboard-full-refresh" type="button" data-refresh-dashboard-usage-full data-requires-admin hidden disabled title="관리자만 Phoenix 최근 3주 이력을 전체 다시 조회할 수 있습니다.">
-              <span aria-hidden="true">↻</span> 최근 3주 전체 새로고침
+            <button class="dashboard-full-refresh-button" id="dashboard-full-refresh" type="button" data-refresh-dashboard-usage-full data-requires-admin hidden disabled title="관리자만 Phoenix 이력을 전체 다시 조회할 수 있습니다.">
+              <span aria-hidden="true">↻</span> 전체 기간 새로고침
             </button>
           </div>
 
@@ -132,7 +132,7 @@
               <div class="active-user-summary" id="active-user-summary"></div>
               <div class="active-user-list-heading"><span>사용자별 활동</span><button class="text-button" type="button" data-nav="settings">기준 설정 <span>→</span></button></div>
               <ul class="active-user-list" id="active-user-list"></ul>
-              <p class="chart-footnote active-user-footnote">최근 21일 기준 · 일평균은 전체 채팅 건수 ÷ 21일입니다.<br>다운로드에는 전체 명단과 사용 일자가 포함됩니다.</p>
+              <p class="chart-footnote active-user-footnote"><span id="active-user-average-period">일평균은 전체 채팅 건수 ÷ 집계 일수입니다.</span><br>다운로드에는 전체 명단과 사용 일자가 포함됩니다.</p>
             </article>
           </div>
 
@@ -316,7 +316,7 @@
               <form class="activity-policy-form" id="activity-policy-form">
                 <p class="panel-label">ACTIVE USER RULE</p>
                 <h4>활성 사용자 기준</h4>
-                <p>최근 3주 이력에서 아래 두 기준을 모두 충족한 사번을 활성 사용자로 집계합니다.</p>
+                <p>집계 기간에 아래 두 기준을 모두 충족한 사번을 활성 사용자로 집계합니다.</p>
                 <div class="activity-policy-fields">
                   <label><span>서로 다른 사용 일수</span><div><input id="active-user-min-days" name="minDays" type="number" min="1" required value="3" /><em>일 이상</em></div></label>
                   <label><span>누적 채팅 수</span><div><input id="active-user-min-chats" name="minChats" type="number" min="1" required value="10" /><em>건 이상</em></div></label>

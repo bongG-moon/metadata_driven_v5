@@ -2,9 +2,9 @@
 
 Phoenix keeps a short retention window.  This module persists only the small
 ``GaiA Input`` projection that the Portal dashboard needs, never raw span
-attributes or credentials. Refreshes merge by project/trace identity: returned
-rows are updated, new rows added, and missing rows retained after Phoenix
-retention/deletion. Completion markers record coverage, not deletion intent.
+attributes or credentials. Refreshes add only new project/trace identities.
+Archived rows stay intact after repeated fetches or Phoenix deletion.
+Completion markers record project/day coverage.
 """
 
 from __future__ import annotations
@@ -23,18 +23,20 @@ from runtime_settings import settings_mapping
 
 DEFAULT_USAGE_HISTORY_COLLECTION = "portal_usage_history"
 DEFAULT_TIMEOUT_MS = 5_000
+_KST = timezone(timedelta(hours=9))
 _RUNTIME_SETTING_NAMES = (
     "MONGODB_URI",
     "MONGODB_DATABASE",
     "PTMORE_USAGE_HISTORY_COLLECTION",
 )
 # One sentinel document in the archive collection serializes full refreshes
-# across Uvicorn processes/instances.  It has no source_project/usage_date and
+# across Portal processes/instances. It has no source_project/usage_date and
 # is therefore naturally excluded from dashboard reads.
 _SYNC_LOCK_DOCUMENT_ID = "__portal_usage_history_sync_lock__"
 _SYNC_LOCK_LEASE_SECONDS = 120
 _SYNC_LOCK_WAIT_SECONDS = 15.0
 _SYNC_LOCK_RETRY_SECONDS = 0.05
+_USAGE_RECORD_TYPE = "usage_history_record"
 _SCOPE_MARKER_RECORD_TYPE = "usage_history_scope_marker"
 _SCOPE_MARKER_DOCUMENT_PREFIX = "__portal_usage_history_scope__"
 
@@ -90,7 +92,7 @@ class UsageHistoryArchiveConfig:
 
 @dataclass(frozen=True)
 class UsageHistoryArchiveRefresh:
-    """Safe refresh summary returned to the Portal route and status response."""
+    """Refresh summary. ``upserted_count`` counts newly inserted traces."""
 
     refresh_id: str
     start_date: str
@@ -181,6 +183,8 @@ class MongoUsageHistoryArchive:
                 serverSelectionTimeoutMS=3_000,
                 connectTimeoutMS=3_000,
                 socketTimeoutMS=DEFAULT_TIMEOUT_MS,
+                w="majority",
+                readPreference="primary",
             )
             self._collection = self._client[config.database][config.collection]
         except PyMongoError as exc:
@@ -213,6 +217,10 @@ class MongoUsageHistoryArchive:
                 [("usage_date", 1), ("query_time", 1)],
                 name="portal_usage_date_time_lookup",
             )
+            self._collection.create_index(
+                [("source_project", 1), ("trace_id", 1)],
+                name="portal_usage_source_trace_lookup",
+            )
         except self._mongo_error:
             # A runtime account can still have document read/write rights even
             # when index DDL is reserved for the database administrator.
@@ -227,12 +235,7 @@ class MongoUsageHistoryArchive:
         source_projects: Iterable[str],
         refresh_started_at: str | None = None,
     ) -> UsageHistoryArchiveRefresh:
-        """Synchronize one fully fetched Phoenix period into the archive.
-
-        Callers supply only fully fetched results. Missing Phoenix rows never
-        delete archived history. Per-trace generation checks still prevent
-        older requests from overwriting newer values.
-        """
+        """Append new traces from one fully fetched period and record its coverage."""
 
         if start_day > end_day:
             raise ValueError("start_day must not be later than end_day")
@@ -241,10 +244,9 @@ class MongoUsageHistoryArchive:
             raise UsageHistoryArchiveError("조회한 Phoenix 프로젝트 정보가 없습니다.")
 
         refresh_id = str(uuid4())
-        # The Portal captures this generation *before* it asks Phoenix for
-        # pages.  A slow older fetch must not overwrite a newer complete fetch
-        # merely because it reached MongoDB later.  Standalone callers without
-        # that upstream value still get a safe generation at archive entry.
+        # The Portal captures the fetch boundary before reading Phoenix pages.
+        # An older fetch can still contribute new traces; scope markers retain
+        # the most recent fetch boundary for their project/day.
         sync_started_at = _text(refresh_started_at) or _utc_now_iso()
         lock_acquired = False
         completed = False
@@ -257,46 +259,21 @@ class MongoUsageHistoryArchive:
             completed_generation = _text(
                 lock_document.get("last_completed_refresh_started_at")
             )
-            if completed_generation and completed_generation >= sync_started_at:
-                # This request began before (or at the same instant as) a
-                # fully completed refresh.  Do not bring back its older view.
-                return UsageHistoryArchiveRefresh(
-                    refresh_id=refresh_id,
-                    start_date=start_day.isoformat(),
-                    end_date=end_day.isoformat(),
-                    project_count=len(projects),
-                    upserted_count=0,
-                    removed_count=0,
-                )
-
             documents = _archive_documents(
                 records,
                 start_day=start_day,
                 end_day=end_day,
                 refresh_id=refresh_id,
-                refreshed_at=sync_started_at,
+                refresh_started_at=sync_started_at,
+                archived_at=_utc_now_iso(),
                 allowed_projects=projects,
             )
 
-            # The sentinel lease serializes the whole refresh scope.  The
-            # per-document condition remains a second safety fence for rows
-            # written by earlier versions of this adapter or an unusually
-            # delayed operation that loses its lease between document writes.
             written_count = 0
             for document in documents:
                 self._renew_sync_lock(owner=refresh_id)
-                document_written = self._write_document_if_not_newer(
-                    document,
-                    refresh_started_at=sync_started_at,
-                )
-                if not document_written:
-                    # A later generation owns this trace.  Do not publish a
-                    # scope marker for an incomplete/older view and do not
-                    # mark this incomplete scope as covered.
-                    raise UsageHistoryArchiveError(
-                        "더 최신 사용 이력 동기화 결과가 있어 현재 결과를 저장하지 않았습니다."
-                    )
-                written_count += 1
+                if self._insert_new_document(document):
+                    written_count += 1
 
             # Coverage includes zero-result days, but merge markers explicitly
             # retain previously archived generations in dashboard/export reads.
@@ -308,19 +285,13 @@ class MongoUsageHistoryArchive:
                 refresh_started_at=sync_started_at,
             ):
                 self._renew_sync_lock(owner=refresh_id)
-                if not self._write_scope_marker_if_not_newer(
-                    marker,
-                    refresh_started_at=sync_started_at,
-                ):
-                    raise UsageHistoryArchiveError(
-                        "더 최신 사용 이력 동기화 결과가 있어 현재 범위를 확정하지 않았습니다."
-                    )
+                self._write_scope_marker_if_not_newer(marker, refresh_started_at=sync_started_at)
 
             self._renew_sync_lock(owner=refresh_id)
             # Retention/deletion in Phoenix is not a request to erase the archive.
             self._complete_and_release_sync_lock(
                 owner=refresh_id,
-                completed_generation=sync_started_at,
+                completed_generation=max(completed_generation, sync_started_at),
             )
             completed = True
             return UsageHistoryArchiveRefresh(
@@ -344,8 +315,8 @@ class MongoUsageHistoryArchive:
         """Acquire the archive-wide MongoDB lease or fail without stale writes.
 
         A single collection-wide lease is intentionally conservative: dashboard
-        refreshes are small and infrequent, while serializing them avoids a
-        cross-process race where older results can overwrite newer values.
+        refreshes are small and infrequent, while serializing them prevents
+        competing writes to the completed coverage markers.
         The completed generation is retained
         in the sentinel after release as a durable fencing marker.
         """
@@ -497,49 +468,28 @@ class MongoUsageHistoryArchive:
         except self._mongo_error:
             return None
 
-    def _write_document_if_not_newer(
-        self,
-        document: Mapping[str, Any],
-        *,
-        refresh_started_at: str,
-    ) -> bool:
-        """Atomically write one row unless another refresh started later.
-
-        ``replace_one(..., upsert=True)`` cannot express this safely: a
-        non-matching conditional filter can attempt a duplicate ``_id`` insert.
-        We therefore try a conditional replacement, then a direct insert only
-        when no row matched.  A duplicate insert means another process won the
-        race and is an expected, non-error outcome.
-        """
-
+    def _insert_new_document(self, document: Mapping[str, Any]) -> bool:
+        """Store a new project/trace without changing an existing document."""
         selector = {
-            "_id": document["_id"],
-            "$or": [
-                {"refresh_started_at": {"$lt": refresh_started_at}},
-                {"refresh_started_at": {"$exists": False}},
-                {"archive_refresh_id": document["archive_refresh_id"]},
-            ],
+            "source_project": document["source_project"],
+            "trace_id": document["trace_id"],
+            "record_type": {"$in": [_USAGE_RECORD_TYPE, None]},
         }
-        try:
-            result = self._collection.replace_one(selector, dict(document), upsert=False)
-        except self._mongo_error as exc:
-            raise UsageHistoryArchiveError(
-                "MongoDB 사용 이력 보관소에 연결할 수 없습니다."
-            ) from exc
-        if bool(getattr(result, "matched_count", 0)):
-            return True
 
-        try:
-            self._collection.insert_one(dict(document))
-            return True
-        except self._mongo_duplicate_error:
-            # A concurrent refresh inserted the same identity after our
-            # conditional lookup.  Its fencing value decides the winner.
-            return False
-        except self._mongo_error as exc:
-            raise UsageHistoryArchiveError(
-                "MongoDB 사용 이력 보관소에 연결할 수 없습니다."
-            ) from exc
+        def insert() -> bool:
+            try:
+                result = self._collection.update_one(
+                    selector, {"$setOnInsert": dict(document)}, upsert=True,
+                )
+            except self._mongo_duplicate_error:
+                # A concurrent importer can win the deterministic _id insert.
+                # A collision with a different identity must still fail.
+                if self._collection.find_one(selector) is None:
+                    raise
+                return False
+            return result.upserted_id is not None
+
+        return self._run(insert)
 
     def _write_scope_marker_if_not_newer(
         self,
@@ -551,6 +501,9 @@ class MongoUsageHistoryArchive:
 
         selector = {
             "_id": marker["_id"],
+            "record_type": _SCOPE_MARKER_RECORD_TYPE,
+            "source_project": marker["source_project"],
+            "usage_date": marker["usage_date"],
             "$or": [
                 {"refresh_started_at": {"$lt": refresh_started_at}},
                 {"refresh_started_at": {"$exists": False}},
@@ -570,9 +523,15 @@ class MongoUsageHistoryArchive:
             self._collection.insert_one(dict(marker))
             return True
         except self._mongo_duplicate_error:
-            # A newer generation created this marker after the conditional
-            # lookup.  The caller must not delete or expose its older scope.
-            return False
+            latest = self._run(lambda: self._collection.find_one({"_id": marker["_id"]}))
+            if (latest and latest.get("record_type") == _SCOPE_MARKER_RECORD_TYPE
+                    and latest.get("source_project") == marker["source_project"]
+                    and latest.get("usage_date") == marker["usage_date"]
+                    and _text(latest.get("refresh_started_at")) > refresh_started_at):
+                return False
+            raise UsageHistoryArchiveError(
+                "MongoDB 사용 이력 범위 상태를 저장할 수 없습니다."
+            ) from None
         except self._mongo_error as exc:
             raise UsageHistoryArchiveError(
                 "MongoDB 사용 이력 범위 상태를 저장할 수 없습니다."
@@ -608,7 +567,9 @@ class MongoUsageHistoryArchive:
             "user_id": 1,
             "user_name": 1,
             "question": 1,
+            "archive_refresh_id": 1,
             "refresh_started_at": 1,
+            "archived_at": 1,
             "archive_mode": 1,
         }
         documents = self._run(
@@ -637,9 +598,11 @@ class MongoUsageHistoryArchive:
                     if generation > scope_generations.get(scope, ""):
                         scope_generations[scope] = generation
                 continue
-            data_documents.append(document)
+            if document.get("record_type") in (_USAGE_RECORD_TYPE, None):
+                data_documents.append(document)
 
         records: list[dict[str, str]] = []
+        seen_traces: set[tuple[str, str]] = set()
         for document in data_documents:
             record = {
                 "query_time": _text(document.get("query_time")),
@@ -651,14 +614,27 @@ class MongoUsageHistoryArchive:
                 "trace_id": _text(document.get("trace_id")),
                 "date": _text(document.get("usage_date")),
             }
-            # Snapshot-era scopes keep their fence; refreshed merge scopes keep all history.
+            # Standalone imports are independently archived and have no scope
+            # marker of their own. Legacy untyped rows keep the snapshot fence.
+            archived = document.get("record_type") == _USAGE_RECORD_TYPE and all(
+                _text(document.get(field))
+                for field in ("archive_refresh_id", "refresh_started_at", "archived_at")
+            )
             marker_generation = scope_generations.get(
                 (record["project"], record["date"])
             )
-            if (record["project"], record["date"]) not in merge_scopes and marker_generation and _text(document.get("refresh_started_at")) != marker_generation:
+            if (not archived and marker_generation
+                    and (record["project"], record["date"]) not in merge_scopes
+                    and _text(document.get("refresh_started_at")) != marker_generation):
                 continue
-            if record["query_time"] and record["project"]:
-                records.append(record)
+            if not record["query_time"] or not record["project"]:
+                continue
+            if record["trace_id"]:
+                identity = (record["project"], record["trace_id"])
+                if identity in seen_traces:
+                    continue
+                seen_traces.add(identity)
+            records.append(record)
         return records
 
     def covered_scopes(
@@ -670,12 +646,9 @@ class MongoUsageHistoryArchive:
     ) -> set[tuple[str, date]]:
         """Return completed project/KST-day scopes for an inclusive date range.
 
-        A scope marker is published only after Phoenix returned successfully for
-        the complete project/day scope, including a legitimate zero-record
-        result.  This read deliberately ignores archive data rows: legacy rows
-        or a partial write are not evidence that Phoenix has completed that
-        scope.  It also neither takes nor alters the refresh lease, so it can
-        safely run alongside the existing refresh/read fencing protocol.
+        A marker from a fetch started after the KST day closed covers that day,
+        even if Phoenix returned zero records. Fetches during the day have only
+        partial coverage and should be retried if the next visit is days later.
         """
 
         if start_day > end_day:
@@ -724,13 +697,14 @@ class MongoUsageHistoryArchive:
                 continue
             project = _text(document.get("source_project"))
             usage_date = _text(document.get("usage_date"))
-            # Match the read-time fence: an incomplete/malformed marker must
-            # not make a scope look safe to skip.
-            if not project or not usage_date or not _text(document.get("refresh_started_at")):
-                continue
             try:
                 scope_day = date.fromisoformat(usage_date)
-            except ValueError:
+                fetched_at = datetime.fromisoformat(_text(document.get("refresh_started_at")))
+                if fetched_at.tzinfo is None or fetched_at.astimezone(_KST).date() <= scope_day:
+                    continue
+            except (ValueError, OverflowError):
+                continue
+            if not project:
                 continue
             if not start_day <= scope_day <= end_day:
                 continue
@@ -773,7 +747,8 @@ def _archive_documents(
     start_day: date,
     end_day: date,
     refresh_id: str,
-    refreshed_at: str,
+    refresh_started_at: str,
+    archived_at: str,
     allowed_projects: tuple[str, ...],
 ) -> list[dict[str, str]]:
     documents_by_id: dict[str, dict[str, str]] = {}
@@ -782,32 +757,33 @@ def _archive_documents(
         if not isinstance(record, Mapping):
             continue
         project = _text(record.get("project") or record.get("source_project"))
+        trace_id = _text(record.get("trace_id"))
         query_time = _text(record.get("query_time") or record.get("occurred_at"))
         usage_date = _date_from_record(record, query_time)
-        if not project or project not in allowed or not usage_date:
+        if project not in allowed or not trace_id or not query_time or not usage_date:
             continue
         parsed_day = date.fromisoformat(usage_date)
         if parsed_day < start_day or parsed_day > end_day:
             continue
         document = {
             "_id": f"phoenix:{usage_record_identity(record)}",
-            "record_type": "usage_history_record",
+            "record_type": _USAGE_RECORD_TYPE,
             "source_project": project,
-            "trace_id": _text(record.get("trace_id")),
+            "trace_id": trace_id,
             "usage_date": usage_date,
             "query_time": query_time,
             "platform": _text(record.get("platform") or record.get("channel")),
             "user_id": _text(record.get("user_id") or record.get("employee_id")),
             "question": _text(record.get("question")),
             "archive_refresh_id": refresh_id,
-            "archived_at": refreshed_at,
-            "last_refreshed_at": refreshed_at,
-            "refresh_started_at": refreshed_at,
+            "archived_at": archived_at,
+            "last_refreshed_at": archived_at,
+            "refresh_started_at": refresh_started_at,
         }
         # Phoenix data has already been deduplicated by trace.  This second
         # guard also protects the archive if a caller accidentally repeats a
         # normalized record in one refresh.
-        documents_by_id[document["_id"]] = document
+        documents_by_id.setdefault(document["_id"], document)
     return list(documents_by_id.values())
 
 

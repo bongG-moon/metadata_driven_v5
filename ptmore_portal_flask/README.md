@@ -120,11 +120,23 @@ PTMORE_METADATA_LIVE_COLLECTION_MAP_JSON = {
 
 ## Phoenix 삭제 후 사용 이력 보존
 
-사용 이력 갱신은 프로젝트·trace ID 기준 병합 방식입니다. 새 이력은 추가하고,
-재조회된 동일 이력은 갱신하지만 Phoenix 조회 결과에서 사라진 기존 MongoDB 행은
-삭제하지 않습니다. 빈 결과와 최근 3주 전체 새로고침에도 동일하게 적용됩니다.
+사용 이력 갱신은 프로젝트·trace ID 기준으로 아직 없는 MongoDB 행만 추가합니다.
+이미 보관된 행은 재조회 또는 전체 새로고침 후에도 그대로 유지합니다.
 완료 표시 문서의 `archive_mode=merge`는 이전 갱신분도 화면·내보내기에 포함함을 뜻합니다.
-기존 문서는 다음 정상 갱신 시 자동으로 이 방식으로 전환됩니다.
+
+배포용 `portal_runtime_config.py`에 조회 기간과 대상 span 이름을 지정하세요.
+
+```python
+# 오늘을 포함한 한국 시간 기준 조회·집계 일수입니다. 1~365일, 기본 21일.
+PTMORE_USAGE_HISTORY_WINDOW_DAYS = 21
+# 정확히 일치하는 span 이름의 목록입니다.
+PTMORE_PHOENIX_SPAN_NAMES_JSON = ["GaiA Input (ChatInput-bNpak)"]
+```
+
+일반 갱신은 오늘과 하루가 끝난 뒤의 조회가 아직 확인되지 않은 날짜를 조회합니다.
+관리자 전체 새로고침은 설정한 기간 전체를 다시 조회합니다.
+사용량 추이 그래프의 월·주·일 범위는 각각 3개월·4주·14일이며 MongoDB 보관 이력을 사용합니다.
+대상 span 이름을 바꾼 뒤 이미 갱신한 날짜까지 다시 조회하려면 관리자 전체 새로고침을 사용하세요.
 
 Phoenix 정리 전에 이 수정본을 모든 Portal 프로세스에 배포하고 재시작하세요.
 별도 집계 도구는 수정된 `usage_analytics/aggregate_usage.py`를 함께 사용하세요.
@@ -134,8 +146,10 @@ Phoenix 정리 전에 이 수정본을 모든 Portal 프로세스에 배포하�
 ### MongoDB 보관 확인 후 Phoenix 자동 정리
 
 Flask의 정상 사용 이력 갱신(일반/전체 새로고침)이 MongoDB 저장까지 성공하면
-백그라운드 스레드로 정리를 요청합니다. 프로젝트·trace ID와 완료 표시를 다시
-조회해 저장을 확인하며, 한국 시간 오늘 포함 최근 3개 날짜는 항상 보존합니다.
+백그라운드 스레드로 정리를 요청합니다. MongoDB primary에서 majority로 읽어
+정확한 프로젝트·trace ID의 보관 문서를 확인합니다. 별도 가져오기 도구에서 보관한
+이력도 같은 조건을 충족하면 정리할 수 있습니다. 한국 시간 오늘 포함 최근 3개 날짜는 보존합니다.
+별도 도구에서도 Portal과 동일한 프로젝트 이름 또는 Relay ID 표기를 사용해야 같은 이력으로 인식합니다.
 최근 구간까지 이어진 trace 및 마지막 MongoDB 조회 이후 끝난 trace는 건너뜁니다.
 MongoDB에 없는 trace는 삭제하지 않습니다. 저장된 질문 이력은 지우지 않습니다.
 
@@ -154,6 +168,23 @@ MongoDB에 없는 trace는 삭제하지 않습니다. 저장된 질문 이력은
 사용량 집계에서 제외됩니다. `requested`/`uncertain`은 결과 불명 상태라 자동 삭제를
 재시도하지 않습니다. 운영자가 Phoenix와 로그를 확인한 뒤 수동 조치해야 합니다.
 
-배포 파일: `portal_core.py`, `phoenix_archive_cleanup.py`, `usage_history_archive.py`.
-모든 Flask 프로세스를 함께 교체·재시작하세요. 전체 span/답변은 MongoDB에
+배포 파일에는 `portal_core.py`, `phoenix_usage.py`, `phoenix_archive_cleanup.py`,
+`usage_history_archive.py`, `templates/main.html`, `static/app.js`가 포함됩니다.
+배포용 설정에 위 두 값을 반영한 뒤 모든 Flask 프로세스를 재시작하세요. 전체 span/답변은 MongoDB에
 백업되지 않으므로 Phoenix 삭제 시 소실됩니다. 파일 용량 회수는 별도 DB 유지보수입니다.
+
+### 웹 서버 없이 사용 이력 동기화
+
+같은 Flask 배포 폴더에서 `sync_phoenix_usage.py`를 실행하면 기존 설정과 보관 로직으로
+설정된 기간을 한 번 조회합니다. 실행 예시와 Phoenix 정리 설정은 파일 상단 주석에도 있습니다.
+
+```bash
+python sync_phoenix_usage.py
+python sync_phoenix_usage.py --dry-run
+python sync_phoenix_usage.py --days 7
+python sync_phoenix_usage.py --execute-cleanup
+```
+
+기본 명령은 기존 MongoDB에 신규 이력만 저장합니다. `--execute-cleanup`을 주고
+`PTMORE_PHOENIX_ARCHIVE_CLEANUP_ENABLED`가 켜져 있으면 저장 완료 후 Phoenix 정리를
+한 배치 실행합니다. 정리는 웹과 같은 보존 기준, 동시 실행 잠금, 배치 한도를 사용합니다.

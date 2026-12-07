@@ -74,6 +74,8 @@ PTMORE_METADATA_LIVE_COLLECTION_MAP_JSON = {
 PTMORE_USAGE_HISTORY_MODE = "phoenix"
 # Phoenix 조회 결과를 MongoDB에 장기 보관하려면 "configured"를 사용합니다.
 PTMORE_USAGE_HISTORY_ARCHIVE_MODE = "configured"
+# 오늘을 포함한 한국 시간 기준 Phoenix 조회·대시보드 집계 일수입니다. 1~365일, 기본 21일.
+PTMORE_USAGE_HISTORY_WINDOW_DAYS = 21
 # Phoenix GraphQL 서비스의 기본 주소입니다.
 PTMORE_PHOENIX_ENDPOINT = "http://gaia-phoenix.example.skhynix.com"
 # Phoenix GraphQL 조회에 사용할 API 키입니다.
@@ -86,8 +88,8 @@ PTMORE_PHOENIX_TIMEOUT_SECONDS = 30
 PTMORE_PHOENIX_PAGE_SIZE = 500
 # 사용 이력 후보 Span을 찾기 위한 Phoenix 필터 조건입니다.
 PTMORE_PHOENIX_FILTER_CONDITION = "span_kind == 'CHAIN'"
-# 이 이름으로 시작하는 Span만 실제 Agent 질의로 집계합니다.
-PTMORE_PHOENIX_SPAN_NAME_PREFIX = "GaiA Input"
+# 목록에 있는 정확한 이름의 Span만 질문 이력으로 수집합니다.
+PTMORE_PHOENIX_SPAN_NAMES_JSON = ["GaiA Input (ChatInput-bNpak)"]
 
 # MongoDB 저장 확인 후 최근 3일 이전 Phoenix trace 자동 정리. False로 중지합니다.
 PTMORE_PHOENIX_ARCHIVE_CLEANUP_ENABLED = True

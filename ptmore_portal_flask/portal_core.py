@@ -187,7 +187,7 @@ _SCHEDULE_ID_PATTERN = re.compile(r"^SCH-[0-9a-f]{8}-[0-9a-f-]{27}$", re.IGNOREC
 # Dashboard usage data is intentionally independent of the metadata-authoring
 # Flow adapter.  Production history always comes from Phoenix; missing
 # configuration is reported explicitly instead of being replaced with samples.
-_USAGE_HISTORY_WINDOW_DAYS = 21
+_DEFAULT_USAGE_HISTORY_WINDOW_DAYS = 21
 _USAGE_HISTORY_MODES = {"phoenix"}
 _USAGE_HISTORY_ARCHIVE_MODES = {"disabled", "configured"}
 _KST = timezone(timedelta(hours=9), name="Asia/Seoul")
@@ -529,6 +529,19 @@ def _usage_history_mode_from_env() -> str:
     return _environment_value("PTMORE_USAGE_HISTORY_MODE", "phoenix").lower()
 
 
+def _usage_history_window_days() -> int:
+    setting = "PTMORE_USAGE_HISTORY_WINDOW_DAYS"
+    default = _DEFAULT_USAGE_HISTORY_WINDOW_DAYS
+    try:
+        days = int(_environment_value(setting, str(default)))
+        if 1 <= days <= 365:
+            return days
+    except ValueError:
+        pass
+    logger.warning("%s must be an integer from 1 to 365; using %d", setting, default)
+    return default
+
+
 def _usage_history_archive_mode_from_env() -> str:
     """Return the explicit long-term archive mode without an implicit fallback."""
 
@@ -543,7 +556,7 @@ def _usage_history_full_refresh_requires_live_archive() -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
                 "code": "phoenix_usage_not_ready",
-                "message": "최근 3주 전체 새로고침에는 Phoenix 조회 모드가 필요합니다.",
+                "message": "사용 이력 전체 새로고침에는 Phoenix 조회 모드가 필요합니다.",
             },
         )
     if _usage_history_archive_mode_from_env() != "configured":
@@ -551,7 +564,7 @@ def _usage_history_full_refresh_requires_live_archive() -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
                 "code": "usage_history_archive_not_ready",
-                "message": "최근 3주 전체 새로고침에는 MongoDB 장기 보관 설정이 필요합니다.",
+                "message": "사용 이력 전체 새로고침에는 MongoDB 장기 보관 설정이 필요합니다.",
             },
         )
 
@@ -782,11 +795,10 @@ def _configured_phoenix_project_count(configuration: Any) -> int:
     return len([project for project in projects if str(project).strip()])
 
 
-def _recent_kst_period(*, days: int = _USAGE_HISTORY_WINDOW_DAYS) -> tuple[date, date]:
+def _recent_kst_period() -> tuple[date, date]:
     """Return an inclusive KST calendar range for the dashboard graph."""
 
-    if days < 1:
-        raise ValueError("days must be at least one")
+    days = _usage_history_window_days()
     end_day = datetime.now(_KST).date()
     return end_day - timedelta(days=days - 1), end_day
 
@@ -1037,7 +1049,7 @@ def _refresh_usage_archive_ranges(
     ranges: list[tuple[date, date]],
     source_projects: tuple[str, ...],
 ) -> tuple[int, int, int]:
-    """Fetch all requested Phoenix ranges, then persist their complete snapshots.
+    """Fetch all requested Phoenix ranges, then append new usage records.
 
     Fetching finishes for every range before MongoDB writes start.  A transient
     Phoenix failure therefore never turns a partially refreshed dashboard into
@@ -1122,7 +1134,7 @@ def _load_recent_usage_snapshot(*, full_refresh: bool = False, cache_only: bool 
             raise HTTPException(status_code=503, detail={"code": "archive_disabled"})
         return _synchronize_recent_usage_snapshot(full_refresh=full_refresh)
 
-    start_day, end_day = _recent_kst_period(days=_USAGE_HISTORY_WINDOW_DAYS)
+    start_day, end_day = _recent_kst_period()
     from usage_charts import chart_start, build_charts
     configuration = _usage_history_archive_config_from_env()
     if _usage_history_archive_configuration_errors(configuration):
@@ -1130,7 +1142,7 @@ def _load_recent_usage_snapshot(*, full_refresh: bool = False, cache_only: bool 
     archive = None
     try:
         archive = _get_usage_history_archive()
-        chart_records = list(archive.read_records(start_day=chart_start(end_day), end_day=end_day))
+        chart_records = list(archive.read_records(start_day=min(chart_start(end_day), start_day), end_day=end_day))
         records = [row for row in chart_records if str(row.get("date") or row.get("query_time") or "")[:10] >= start_day.isoformat()]
     except Exception as exc:
         raise HTTPException(status_code=503, detail={
@@ -1180,10 +1192,10 @@ def _load_recent_usage_snapshot(*, full_refresh: bool = False, cache_only: bool 
 def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[str, Any]:
     """Load recent history from MongoDB and refresh only required Phoenix days.
 
-    In the configured archive mode the normal dashboard path always refreshes
-    the current KST day and only backfills historical project/day scopes that
-    have no successful snapshot marker.  An administrator can explicitly set
-    ``full_refresh`` to re-query the entire rolling 21-day range.
+    In the configured archive mode the dashboard always refreshes today and
+    backfills project/day scopes that have no completed, full-day marker.
+    An administrator can explicitly set
+    ``full_refresh`` to re-query the entire configured range.
     """
 
     mode = _usage_history_mode_from_env()
@@ -1199,7 +1211,8 @@ def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[st
             },
         )
 
-    start_day, end_day = _recent_kst_period(days=_USAGE_HISTORY_WINDOW_DAYS)
+    start_day, end_day = _recent_kst_period()
+    window_days = (end_day - start_day).days + 1
     try:
         phoenix_configuration = _phoenix_usage_config_from_env()
     except PhoenixUsageUnavailableError as exc:
@@ -1258,7 +1271,7 @@ def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[st
         try:
             raw_records = _fetch_phoenix_usage_history(
                 phoenix_configuration,
-                days=_USAGE_HISTORY_WINDOW_DAYS,
+                days=window_days,
                 today=end_day,
             )
         except PhoenixUsageUnavailableError as exc:
@@ -1274,9 +1287,9 @@ def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[st
             "mode": "disabled",
             "status": "not_used",
             "full_refresh": bool(full_refresh),
-            "updated_day_count": _USAGE_HISTORY_WINDOW_DAYS,
+            "updated_day_count": window_days,
             "updated_range_count": 1,
-            "message": "장기 보관이 비활성화되어 Phoenix 최근 3주 이력을 매번 조회했습니다.",
+            "message": f"장기 보관이 비활성화되어 Phoenix 최근 {window_days}일 이력을 매번 조회했습니다.",
         }
     else:
         # First read the compact archive and its marker-only coverage. A
@@ -1291,9 +1304,6 @@ def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[st
         if full_refresh:
             refresh_days = set(all_days)
         else:
-            # The user specifically requested that the current KST day remain
-            # live. Historical days are fetched only while at least one
-            # configured project lacks a completed archive scope marker.
             refresh_days = {end_day}
             for candidate_day in all_days - {end_day}:
                 if any(
@@ -1326,9 +1336,9 @@ def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[st
             "upserted_count": upserted_count,
             "removed_count": removed_count,
             "message": (
-                "관리자 요청으로 최근 3주 사용 이력을 Phoenix에서 전체 갱신했습니다."
+                f"관리자 요청으로 최근 {window_days}일 사용 이력을 Phoenix에서 전체 갱신했습니다."
                 if full_refresh
-                else "MongoDB 보관 이력을 표시하고 당일·누락 날짜만 Phoenix에서 갱신했습니다."
+                else "MongoDB 보관 이력을 표시하고 당일과 보관 확인이 필요한 날짜를 Phoenix에서 조회했습니다."
             ),
         }
 
@@ -1347,9 +1357,9 @@ def _synchronize_recent_usage_snapshot(*, full_refresh: bool = False) -> dict[st
             "status": "connected",
             "label": "Phoenix·MongoDB 사용 이력" if archive_mode == "configured" else "Phoenix 사용 이력",
             "detail": (
-                "MongoDB 보관 이력을 우선 표시하고, 당일과 아직 보관되지 않은 날짜만 Phoenix에서 조회했습니다."
+                "MongoDB 보관 이력에 Phoenix에서 새로 확인된 이력을 추가했습니다."
                 if archive_mode == "configured"
-                else "최근 3주 GaiA Input 기록을 요청 시점에 조회했습니다."
+                else f"최근 {window_days}일 GaiA Input 기록을 요청 시점에 조회했습니다."
             ),
             "fetched_at": fetched_at,
             "period": {"start": start_day.isoformat(), "end": end_day.isoformat()},
@@ -3226,7 +3236,7 @@ def _default_portal_settings() -> dict[str, Any]:
     return {
         "gaia_api_caller_employee_id": "",
         "usage_policy": {
-            "history_window_days": 21,
+            "history_window_days": _usage_history_window_days(),
             "active_user_min_distinct_days": 3,
             "active_user_min_chat_count": 10,
         },
@@ -3455,7 +3465,6 @@ def _normalise_portal_settings(document: Mapping[str, Any] | None) -> dict[str, 
     stored_policy = document.get("usage_policy")
     if isinstance(stored_policy, Mapping):
         for key in (
-            "history_window_days",
             "active_user_min_distinct_days",
             "active_user_min_chat_count",
         ):
@@ -5514,7 +5523,7 @@ def _build_usage_dashboard(
 
     Supplying an inclusive ``start_day`` / ``end_day`` zero-fills the graph.
     That is used by the live Phoenix path so a quiet day remains visible in
-    the required recent-three-week dashboard rather than disappearing.
+    the dashboard period rather than disappearing.
     """
 
     if (start_day is None) != (end_day is None):
@@ -5590,7 +5599,7 @@ def _build_usage_dashboard(
     ]
     active_users.sort(key=lambda item: (-item["chat_count"], -item["distinct_days"], item["employee_id"]))
 
-    # A fully quiet, zero-filled 21-day period still has graph rows.  Keep the
+    # A fully quiet, zero-filled period still has graph rows.  Keep the
     # denominator at one so its bar heights stay at 0 instead of raising a
     # division-by-zero error during a successful empty Phoenix refresh.
     max_users = max(1, max((item["unique_users"] for item in usage_by_day), default=0))
@@ -5711,7 +5720,7 @@ def _portal_data_for_access(access: PortalAccess) -> dict[str, Any]:
 
     settings = _normalise_portal_settings(access.settings)
     recent_runs, recent_runs_message = _load_dashboard_recent_schedule_runs()
-    start_day, end_day = _recent_kst_period(days=_USAGE_HISTORY_WINDOW_DAYS)
+    start_day, end_day = _recent_kst_period()
     dashboard = _build_usage_dashboard(
         [],
         settings["usage_policy"],
@@ -6957,7 +6966,7 @@ def _usage_history_csv_response(
 
 @application.get("/api/dashboard/usage")
 def dashboard_usage_data(request: Request) -> dict[str, Any]:
-    """Return the cache-first 3-week dashboard plus source status."""
+    """Return the cache-first dashboard for the configured period."""
 
     access = _portal_access(request)
     usage_policy = _normalise_portal_settings(access.settings)["usage_policy"]
@@ -6990,7 +6999,7 @@ def _dashboard_usage_response(
 
 @application.post("/api/dashboard/usage/refresh")
 def dashboard_usage_full_refresh(request: Request) -> dict[str, Any]:
-    """Rebuild the rolling 21-day archive snapshot on explicit admin request."""
+    """Re-query the configured period on explicit admin request."""
 
     access = _require_active_admin(request)
     _usage_history_full_refresh_requires_live_archive()
@@ -7008,7 +7017,7 @@ def dashboard_usage_export_csv(
 ) -> Response:
     """Download recent or archived usage history as Excel-compatible CSV.
 
-    The default is the same recent three-week period shown on the dashboard.
+    The default is the same configured period shown on the dashboard.
     Administrators can use ``scope=all`` or a completed date range once the
     long-term archive is enabled; ordinary users can download the same usage
     history without receiving any secret configuration details.
@@ -7020,7 +7029,7 @@ def dashboard_usage_export_csv(
         start_date=start_date,
         end_date=end_date,
     )
-    recent_start, recent_end = _recent_kst_period(days=_USAGE_HISTORY_WINDOW_DAYS)
+    recent_start, recent_end = _recent_kst_period()
     if _usage_export_requires_archive_admin(
         scope=selected_scope,
         requested_period=requested_period,
@@ -7053,7 +7062,7 @@ def dashboard_usage_export_csv(
             )
 
     # The default recent download, and a date range that overlaps it, uses the
-    # same cache-first dashboard snapshot.  It refreshes today and any missing
+    # same cache-first dashboard snapshot. It refreshes today and any missing
     # historical scope before exporting without turning every CSV download
     # into a full Phoenix re-query.
     snapshot = _load_recent_usage_snapshot()
