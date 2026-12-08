@@ -168,15 +168,15 @@ MongoDB에 없는 trace는 삭제하지 않습니다. 저장된 질문 이력은
 사용량 집계에서 제외됩니다. `requested`/`uncertain`은 결과 불명 상태라 자동 삭제를
 재시도하지 않습니다. 운영자가 Phoenix와 로그를 확인한 뒤 수동 조치해야 합니다.
 
-배포 파일에는 `portal_core.py`, `phoenix_usage.py`, `phoenix_archive_cleanup.py`,
-`usage_history_archive.py`, `templates/main.html`, `static/app.js`가 포함됩니다.
+Flask의 이력 조회·보관·정리 로직은 `sync_phoenix_usage.py`에서 함께 관리합니다.
 배포용 설정에 위 두 값을 반영한 뒤 모든 Flask 프로세스를 재시작하세요. 전체 span/답변은 MongoDB에
 백업되지 않으므로 Phoenix 삭제 시 소실됩니다. 파일 용량 회수는 별도 DB 유지보수입니다.
 
 ### 웹 서버 없이 사용 이력 동기화
 
-같은 Flask 배포 폴더에서 `sync_phoenix_usage.py`를 실행하면 기존 설정과 보관 로직으로
-설정된 기간을 한 번 조회합니다. 실행 예시와 Phoenix 정리 설정은 파일 상단 주석에도 있습니다.
+`sync_phoenix_usage.py`와 `portal_runtime_config.py` 두 파일을 같은 폴더에 두고
+`python -m pip install requests pymongo`로 패키지를 설치하면 어디서든 직접 실행할 수
+있습니다. 실행 예시와 Phoenix 정리 설정은 파일 상단 주석에도 있습니다.
 
 ```bash
 python sync_phoenix_usage.py
@@ -188,3 +188,9 @@ python sync_phoenix_usage.py --execute-cleanup
 기본 명령은 기존 MongoDB에 신규 이력만 저장합니다. `--execute-cleanup`을 주고
 `PTMORE_PHOENIX_ARCHIVE_CLEANUP_ENABLED`가 켜져 있으면 저장 완료 후 Phoenix 정리를
 한 배치 실행합니다. 정리는 웹과 같은 보존 기준, 동시 실행 잠금, 배치 한도를 사용합니다.
+
+### MongoDB 보관 이력과 Phoenix 장애
+
+장기 보관 모드에서는 대시보드가 MongoDB 데이터를 먼저 보여주고 Phoenix 갱신을 시도합니다.
+Phoenix 연결 오류가 발생하면 기존 이력을 표시하고 갱신 오류를 안내합니다. MongoDB 보관
+이력도 조회할 수 없으면 사용 이력 API가 오류를 반환합니다.

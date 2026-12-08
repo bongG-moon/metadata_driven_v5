@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 import sys
 from datetime import date
@@ -15,11 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-SPEC = importlib.util.spec_from_file_location("_flask_phoenix_usage_test", ROOT / "phoenix_usage.py")
-assert SPEC is not None and SPEC.loader is not None
-phoenix = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = phoenix
-SPEC.loader.exec_module(phoenix)
+import sync_phoenix_usage as phoenix
 
 NAME = "GaiA Input (ChatInput-bNpak)"
 ANOTHER = "GaiA Input (ChatInput-foo)"

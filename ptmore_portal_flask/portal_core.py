@@ -30,15 +30,22 @@ from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.sessions import SessionMiddleware
-from runtime_settings import get_setting
+from sync_phoenix_usage import (
+    _usage_history_archive_configuration_errors,
+    _usage_history_archive_protected_collection_names,
+    _usage_history_window_days,
+    get_setting,
+)
 
 
 ROOT = Path(__file__).parent
 STATIC_ROOT = ROOT / "static"
+_TEMPLATES = Environment(loader=FileSystemLoader(ROOT / "templates"), autoescape=select_autoescape())
 
 # Runtime settings use HCP Secret/process values first and an optional private
 # Python configuration module second.  No `.env` loader is required.
@@ -187,7 +194,6 @@ _SCHEDULE_ID_PATTERN = re.compile(r"^SCH-[0-9a-f]{8}-[0-9a-f-]{27}$", re.IGNOREC
 # Dashboard usage data is intentionally independent of the metadata-authoring
 # Flow adapter.  Production history always comes from Phoenix; missing
 # configuration is reported explicitly instead of being replaced with samples.
-_DEFAULT_USAGE_HISTORY_WINDOW_DAYS = 21
 _USAGE_HISTORY_MODES = {"phoenix"}
 _USAGE_HISTORY_ARCHIVE_MODES = {"disabled", "configured"}
 _KST = timezone(timedelta(hours=9), name="Asia/Seoul")
@@ -319,8 +325,13 @@ class ScheduleCreateRequest(BaseModel):
     @field_validator("email_recipients")
     @classmethod
     def validate_emails(cls, values):
-        from schedule_mail import parse_recipients
-        return parse_recipients(values)
+        addresses: dict[str, str] = {}
+        for value in values:
+            address = value.strip()
+            if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", address):
+                raise ValueError("메일 주소 형식을 확인해 주세요.")
+            addresses.setdefault(address.lower(), address)
+        return list(addresses.values())
 
     recipient_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
 
@@ -529,19 +540,6 @@ def _usage_history_mode_from_env() -> str:
     return _environment_value("PTMORE_USAGE_HISTORY_MODE", "phoenix").lower()
 
 
-def _usage_history_window_days() -> int:
-    setting = "PTMORE_USAGE_HISTORY_WINDOW_DAYS"
-    default = _DEFAULT_USAGE_HISTORY_WINDOW_DAYS
-    try:
-        days = int(_environment_value(setting, str(default)))
-        if 1 <= days <= 365:
-            return days
-    except ValueError:
-        pass
-    logger.warning("%s must be an integer from 1 to 365; using %d", setting, default)
-    return default
-
-
 def _usage_history_archive_mode_from_env() -> str:
     """Return the explicit long-term archive mode without an implicit fallback."""
 
@@ -573,7 +571,7 @@ def _usage_history_archive_config_from_env() -> Any:
     """Load non-secret MongoDB archive settings only; do not connect yet."""
 
     try:
-        from usage_history_archive import UsageHistoryArchiveConfig, UsageHistoryArchiveError
+        from sync_phoenix_usage import UsageHistoryArchiveConfig, UsageHistoryArchiveError
     except ImportError as exc:
         raise PhoenixUsageUnavailableError(
             "사용 이력 보관 모듈을 불러올 수 없습니다."
@@ -587,55 +585,6 @@ def _usage_history_archive_config_from_env() -> Any:
         ) from exc
 
 
-def _usage_history_archive_protected_collection_names() -> tuple[str, ...]:
-    """Collect every Portal/metadata MongoDB collection the archive must avoid."""
-
-    portal_collections = _portal_mongodb_collection_settings_from_env()
-    protected: set[str] = {
-        str(name).strip()
-        for name in portal_collections.all_collections
-        if str(name).strip()
-    }
-    # The employee directory is a separate, read-only Portal collection.  Do
-    # not allow the Phoenix archive to overwrite it through a misconfigured
-    # collection name.
-    configured_directory_collection = _environment_value(
-        "PTMORE_EMPLOYEE_DIRECTORY_COLLECTION",
-        _DEFAULT_EMPLOYEE_DIRECTORY_COLLECTION,
-    )
-    if configured_directory_collection:
-        protected.add(str(configured_directory_collection).strip())
-    live_settings = _live_metadata_read_settings_from_env()
-    for metadata_type in _METADATA_TYPES:
-        collection_name = live_settings.collection_for(metadata_type)
-        if collection_name:
-            protected.add(collection_name)
-    return tuple(sorted(protected))
-
-
-def _usage_history_archive_configuration_errors(configuration: Any) -> list[str]:
-    """Return safe archive setup errors, including cross-collection collisions."""
-
-    errors = [
-        str(item)
-        for item in getattr(configuration, "configuration_errors", ())
-        if str(item).strip()
-    ]
-    collection = str(getattr(configuration, "collection", "") or "").strip()
-    try:
-        from usage_history_archive import collection_name_conflicts
-    except ImportError as exc:
-        raise PhoenixUsageUnavailableError(
-            "사용 이력 보관 모듈을 불러올 수 없습니다."
-        ) from exc
-    if collection_name_conflicts(
-        collection,
-        _usage_history_archive_protected_collection_names(),
-    ):
-        errors.append("PTMORE_USAGE_HISTORY_COLLECTION")
-    return list(dict.fromkeys(errors))
-
-
 def _get_usage_history_archive() -> Any:
     """Open the request-scoped MongoDB usage-history archive adapter."""
 
@@ -643,7 +592,7 @@ def _get_usage_history_archive() -> Any:
         return _usage_history_archive_factory()
 
     try:
-        from usage_history_archive import MongoUsageHistoryArchive, UsageHistoryArchiveError
+        from sync_phoenix_usage import MongoUsageHistoryArchive, UsageHistoryArchiveError
     except ImportError as exc:
         raise PhoenixUsageUnavailableError(
             "사용 이력 보관 모듈을 불러올 수 없습니다."
@@ -739,7 +688,7 @@ def _phoenix_usage_config_from_env() -> Any:
         return _phoenix_usage_config_factory()
 
     try:
-        from phoenix_usage import PhoenixUsageConfig, PhoenixUsageError
+        from sync_phoenix_usage import PhoenixUsageConfig, PhoenixUsageError
     except ImportError as exc:
         raise PhoenixUsageUnavailableError(
             "Phoenix 사용 이력 모듈을 불러올 수 없습니다."
@@ -765,7 +714,7 @@ def _fetch_phoenix_usage_history(
         return list(_phoenix_usage_fetcher(configuration, days=days, today=today))
 
     try:
-        from phoenix_usage import PhoenixUsageError, fetch_recent_usage
+        from sync_phoenix_usage import PhoenixUsageError, fetch_recent_usage
     except ImportError as exc:
         raise PhoenixUsageUnavailableError(
             "Phoenix 사용 이력 모듈을 불러올 수 없습니다."
@@ -876,7 +825,7 @@ def _usage_record_identity(record: Mapping[str, Any]) -> str:
     """Use the archive's project-plus-trace identity for safe live/archive merging."""
 
     try:
-        from usage_history_archive import usage_record_identity
+        from sync_phoenix_usage import usage_record_identity
     except ImportError as exc:
         raise PhoenixUsageUnavailableError(
             "사용 이력 보관 모듈을 불러올 수 없습니다."
@@ -1097,7 +1046,7 @@ def _refresh_usage_archive_ranges(
         # Only after every MongoDB range write succeeds. Never wait for cleanup
         # in the request, and never turn a cleanup failure into a save failure.
         try:
-            from phoenix_archive_cleanup import schedule_cleanup
+            from sync_phoenix_usage import schedule_cleanup
             schedule_cleanup(configuration, _usage_history_archive_config_from_env())
         except Exception as exc:
             logger.warning("Phoenix cleanup scheduling failed (%s); archive retained", type(exc).__name__)
@@ -5821,8 +5770,9 @@ async def login(request: Request, sub_path: str = ""):
 
 
 @application.get("/", include_in_schema=False)
-async def index() -> FileResponse:
-    return FileResponse(STATIC_ROOT / "index.html")
+async def index(request: Request) -> HTMLResponse:
+    template = _TEMPLATES.get_template("main.html")
+    return HTMLResponse(template.render(session=request.scope.get("session", {})))
 
 
 @application.get("/.well-known/appspecific/com.chrome.devtools.json", include_in_schema=False)

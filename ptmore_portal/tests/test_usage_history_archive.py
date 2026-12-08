@@ -18,7 +18,8 @@ import usage_history_archive as archive_module
 @pytest.fixture(autouse=True, params=["ptmore_portal", "ptmore_portal_flask"])
 def archive_implementation(request, monkeypatch):
     import importlib.util
-    path = ROOT.parent / request.param / "usage_history_archive.py"
+    filename = "sync_phoenix_usage.py" if request.param == "ptmore_portal_flask" else "usage_history_archive.py"
+    path = ROOT.parent / request.param / filename
     monkeypatch.syspath_prepend(str(path.parent))
     name = "_archive_test_" + request.param
     spec = importlib.util.spec_from_file_location(name, path)

@@ -43,7 +43,7 @@ application = flask_portal.app
 def test_phoenix_cleanup_only_after_archive_success(monkeypatch, failure):
     from datetime import date
     from types import SimpleNamespace
-    import phoenix_archive_cleanup
+    import sync_phoenix_usage
     events = []
     config = SimpleNamespace()
     class Archive:
@@ -64,7 +64,7 @@ def test_phoenix_cleanup_only_after_archive_success(monkeypatch, failure):
     monkeypatch.setattr(portal_core, "_fetch_phoenix_usage_range", fetch)
     monkeypatch.setattr(portal_core, "_get_usage_history_archive", Archive)
     monkeypatch.setattr(portal_core, "_usage_history_archive_config_from_env", lambda: config)
-    monkeypatch.setattr(phoenix_archive_cleanup, "schedule_cleanup", dispatch)
+    monkeypatch.setattr(sync_phoenix_usage, "schedule_cleanup", dispatch)
     day = date(2026, 10, 18)
     if failure in ("fetch", "save"):
         with pytest.raises(portal_core.HTTPException):
@@ -130,16 +130,11 @@ def test_group_delivery_channels_roundtrip(client, monkeypatch):
     assert client.post("/api/schedules", json={**body, "mail_enabled": False}).status_code == 422
 
 
-def test_mail_adapter_is_explicitly_disconnected():
-    from schedule_mail import parse_recipients, build_schedule_email, send_schedule_email
-    assert parse_recipients("aaa@sk.com; bbb@sk.com; aaa@sk.com") == ["aaa@sk.com", "bbb@sk.com"]
-    with pytest.raises(ValueError):
-        parse_recipients(["bad-address"])
-    message = build_schedule_email(["aaa@sk.com"], "질문", "답변")
-    assert message["From"] == "ptmorepkg.bot@sk.com"
-    assert "답변" in message.get_content()
-    with pytest.raises(RuntimeError, match="연결되지"):
-        send_schedule_email(["aaa@sk.com"], "질문", "답변")
+def test_legacy_schedule_email_field_validates_and_deduplicates():
+    validate = portal_core.ScheduleCreateRequest.validate_emails
+    assert validate(["aaa@sk.com", "bbb@sk.com", "AAA@sk.com"]) == ["aaa@sk.com", "bbb@sk.com"]
+    with pytest.raises(ValueError, match="메일 주소 형식"):
+        validate(["bad-address"])
 
 
 def test_schedule_email_and_custom_interval_roundtrip(client, monkeypatch):
@@ -168,7 +163,7 @@ def _load_flask_index_module():
 def _load_runtime_settings_module():
     """Load the tracked runtime-setting resolver on demand."""
 
-    return importlib.import_module("runtime_settings")
+    return importlib.import_module("sync_phoenix_usage")
 
 
 def _install_private_runtime_settings(
@@ -338,6 +333,21 @@ def test_index_exports_the_exact_web_main_flask_application() -> None:
 
     assert index.application is flask_portal.app
     assert index.application is application
+
+
+def test_compatibility_index_renders_the_same_template():
+    from types import SimpleNamespace
+
+    request = SimpleNamespace(scope={"session": {"emp_no": "2069026", "emp_name": "<사용자>"}})
+    # The compatibility route renders synchronously inside its coroutine.
+    with pytest.raises(StopIteration) as rendered:
+        portal_core.index(request).send(None)
+    response = rendered.value.value
+    page = response.body.decode()
+    assert response.status_code == 200
+    assert 'id="active-user-download"' in page
+    assert "pictures/2069026.jpg" in page
+    assert "&lt;사용자&gt;" in page
 
 
 def test_flask_entrypoint_imports_and_renders_without_python_dotenv(

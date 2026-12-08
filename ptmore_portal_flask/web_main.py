@@ -40,7 +40,7 @@ from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
 import portal_core
-from runtime_settings import get_setting
+from sync_phoenix_usage import get_setting
 
 
 os.environ["NLS_LANG"] = [

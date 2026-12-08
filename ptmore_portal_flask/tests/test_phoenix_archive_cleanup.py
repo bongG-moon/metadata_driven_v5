@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import phoenix_archive_cleanup as m
+import sync_phoenix_usage as m
 
 NOW = datetime(2026, 10, 18, 12, tzinfo=m.KST)
 

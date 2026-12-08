@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 from datetime import date, timedelta, timezone
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +17,138 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import sync_phoenix_usage as cli
+
+
+@pytest.fixture
+def isolated_script(tmp_path):
+    script = tmp_path / "sync_phoenix_usage.py"
+    shutil.copyfile(ROOT / script.name, script)
+
+    def run(*args, bootstrap=None):
+        # Ignore the developer's credentials and import paths. The child has
+        # its own working directory containing only the copied deployment files.
+        environ = {
+            name: value for name, value in os.environ.items()
+            if not name.upper().startswith(("PTMORE_", "MONGODB_", "PYTHON"))
+            and not name.upper().endswith("_PROXY")
+        }
+        command = [str(script), *args] if bootstrap is None else ["-c", bootstrap, str(script), *args]
+        return subprocess.run(
+            [sys.executable, "-E", "-X", "utf8", *command],
+            cwd=tmp_path, env=environ, capture_output=True, encoding="utf-8", timeout=15,
+        )
+
+    return run
+
+
+def test_copied_script_shows_help_without_any_other_project_files(isolated_script):
+    result = isolated_script("--help")
+    assert result.returncode == 0, result.stderr
+    assert "--dry-run" in result.stdout
+    assert "--execute-cleanup" in result.stdout
+
+
+@pytest.mark.parametrize(("protected_setting", "collection"), [
+    ("", "portal_settings"),
+    ("PTMORE_PORTAL_SETTINGS_COLLECTION = 'custom_settings'\n", "custom_settings"),
+    ("PTMORE_METADATA_LIVE_COLLECTION_MAP_JSON = {'domain': 'custom_domain'}\n", "custom_domain"),
+])
+def test_copied_script_rejects_protected_archive_target_before_query(
+    tmp_path, isolated_script, protected_setting, collection,
+):
+    (tmp_path / "portal_runtime_config.py").write_text(
+        "PTMORE_PHOENIX_ENDPOINT = 'http://127.0.0.1:1'\n"
+        "PTMORE_PHOENIX_API_KEY = 'fixture-key'\n"
+        "PTMORE_PHOENIX_PROJECTS_JSON = ['fixture-project']\n"
+        "MONGODB_URI = 'mongodb://fixture:fixture-password@127.0.0.1:1'\n"
+        "MONGODB_DATABASE = 'fixture-db'\n"
+        f"{protected_setting}PTMORE_USAGE_HISTORY_COLLECTION = {collection!r}\n",
+        encoding="utf-8",
+    )
+
+    result = isolated_script("--execute-cleanup")
+
+    assert result.returncode == 1
+    assert "PTMORE_USAGE_HISTORY_COLLECTION" in result.stderr
+    assert "Phoenix 조회" not in result.stdout + result.stderr
+    assert "fixture-password" not in result.stdout + result.stderr
+
+
+def test_copied_script_and_config_can_query_phoenix_without_flask(
+    tmp_path, isolated_script,
+):
+    (tmp_path / "portal_runtime_config.py").write_text(
+        "PTMORE_PHOENIX_ENDPOINT = 'https://phoenix.example'\n"
+        "PTMORE_PHOENIX_API_KEY = 'fixture-key'\n"
+        "PTMORE_PHOENIX_PROJECTS_JSON = ['fixture-project']\n"
+        "PTMORE_PHOENIX_SPAN_NAMES_JSON = ['GaiA Input (ChatInput-test)']\n"
+        "PTMORE_USAGE_HISTORY_WINDOW_DAYS = 1\n",
+        encoding="utf-8",
+    )
+    # Patch the HTTP transport in memory, keeping only script and config on
+    # disk. The real importer still loads config, queries all pages and dedups.
+    bootstrap = dedent("""
+        import runpy
+        import sys
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        project_id = "UHJvamVjdDox"
+        span_name = "GaiA Input (ChatInput-test)"
+        cursors = []
+
+        def post(self, url, *, headers, json, **kwargs):
+            assert url == "https://phoenix.example/graphql"
+            assert headers["Authorization"] == "Bearer fixture-key"
+            assert "mutation" not in json["query"]
+            variables = json["variables"]
+            if variables == {"name": "fixture-project"}:
+                data = {"projects": {"edges": [
+                    {"node": {"id": project_id, "name": "fixture-project"}}
+                ]}}
+            else:
+                assert variables["projectId"] == project_id
+                assert span_name in variables["filterCondition"]
+                start = datetime.fromisoformat(variables["timeRange"]["start"])
+                end = datetime.fromisoformat(variables["timeRange"]["end"])
+                assert end - start == timedelta(days=1)
+                span = {
+                    "name": span_name,
+                    "context": {"traceId": "a" * 32},
+                    "startTime": (start + timedelta(minutes=5)).isoformat(),
+                    "attributes": {"input": {"value": {"question": "fixture-question"}}},
+                }
+                cursor = variables["after"]
+                cursors.append(cursor)
+                if cursor is None:
+                    nodes = [span]
+                    page = {"hasNextPage": True, "endCursor": "page-2"}
+                else:
+                    nodes = [span, {
+                        **span, "name": span_name + " suffix", "context": {"traceId": "b" * 32},
+                    }]
+                    page = {"hasNextPage": False, "endCursor": None}
+                data = {"node": {"id": project_id, "spans": {
+                    "edges": [{"node": node} for node in nodes], "pageInfo": page,
+                }}}
+            return SimpleNamespace(status_code=200, json=lambda: {"data": data})
+
+        sys.argv = sys.argv[1:]
+        with patch("requests.Session.post", post):
+            try:
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            except SystemExit as exc:
+                assert exc.code == 0, exc.code
+        assert cursors == [None, "page-2"]
+        assert "portal_core" not in sys.modules and "flask" not in sys.modules
+    """)
+    result = isolated_script("--dry-run", bootstrap=bootstrap)
+
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "이력 1건" in result.stdout
+    assert "fixture-question" not in result.stdout + result.stderr
+    assert "fixture-key" not in result.stdout + result.stderr
 
 
 @pytest.fixture
